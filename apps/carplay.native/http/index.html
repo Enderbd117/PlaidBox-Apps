@@ -613,7 +613,7 @@
   'use strict';
   const API = 'http://127.0.0.1:49530';
   const WS_URL = 'ws://127.0.0.1:49530/ws';
-  const UI_VERSION = '1.0.15';
+  const UI_VERSION = '1.0.16';
   const WS_BACKOFF_MS = [400, 800, 1500, 2500];
   const KEYFRAME_MIN_INTERVAL_MS = 1500;
 
@@ -1934,7 +1934,7 @@
       const btReady = !!(wp.native_bluez_active || wp.bluez_dbus_ready);
       const isWiredWaitingPhase = phase === 'WAITING' || phase === 'WAIT_CABLE'
         || phase === 'WAIT_WIRELESS' || phase === 'WAIT_HOTSPOT'
-        || phase === 'WAIT_BT_DONGLE' || phase === 'IDLE' || phase === '';
+        || phase === 'WAIT_BT_DONGLE' || phase === 'BOOTING' || phase === 'IDLE' || phase === '';
 
       let showWiredGuide = false;
       if (streamActive) {
@@ -2002,7 +2002,7 @@
           ],
           showRecovery: false,
         });
-      } else if (usbDetected && !st.lockdown_paired && (phase === 'PAIRING' || hasUsbIphone)) {
+      } else if (usbDetected && !st.lockdown_paired && phase === 'PAIRING') {
         showWiredGuide = true;
         titleEl.textContent = '请在 iPhone 上点击「信任」';
         subEl.textContent = '检测到手套箱 USB 已接入 iPhone，完成信任授权后将自动切入 CarPlay';
@@ -2022,8 +2022,11 @@
         });
       } else if (usbDetected && isWiredWaitingPhase) {
         showWiredGuide = true;
+        const waitDetail = (st.phase_zh && st.phase_zh.indexOf('等待插入') === -1)
+          ? st.phase_zh
+          : (st.usb_diagnosis_zh || '正在协商手套箱 USB 数据通道，请保持 iPhone 解锁');
         titleEl.textContent = '已检测到有线 iPhone';
-        subEl.textContent = st.usb_diagnosis_zh || '正在协商手套箱 USB 数据通道，请保持 iPhone 解锁';
+        subEl.textContent = waitDetail;
         setStep(1, 'done', 'USB 接入'); setStep(2, 'active', '通道协商'); setStep(3, '', '自动投屏');
         line1.className = 'step-line lit'; line2.className = 'step-line';
         renderWiredGuide({
@@ -2031,10 +2034,31 @@
           tone: 'tone-warn',
           title: '已检测到手套箱 USB iPhone',
           lines: [
+            waitDetail,
             '请保持 iPhone 屏幕解锁，等待弹出「信任此电脑」或自动切入 CarPlay。',
           ],
           showRecovery: true,
           recoveryHint: '若等待超过 10 秒无反应，可尝试一键恢复：',
+        });
+      } else if (usbDetected && !st.lockdown_paired) {
+        showWiredGuide = true;
+        const negDetail = (st.phase_zh && st.phase_zh.indexOf('等待插入') === -1)
+          ? st.phase_zh
+          : '已检测到手套箱 USB iPhone，正在确认信任状态与数据通道…';
+        titleEl.textContent = '正在协商有线 CarPlay 通道…';
+        subEl.textContent = negDetail;
+        setStep(1, 'done', 'USB 接入'); setStep(2, 'active', '确认信任'); setStep(3, '', '自动投屏');
+        line1.className = 'step-line lit'; line2.className = 'step-line';
+        renderWiredGuide({
+          show: true,
+          tone: 'tone-warn',
+          title: '已检测到手套箱 USB iPhone',
+          lines: [
+            negDetail,
+            '请保持 iPhone 解锁；如未弹出「信任」或长时间无反应，可点击下方一键恢复。',
+          ],
+          showRecovery: true,
+          recoveryHint: '通道长时间未响应？可一键恢复：',
         });
       } else if (usbDetected || activeConnecting) {
         showWiredGuide = usbDetected;

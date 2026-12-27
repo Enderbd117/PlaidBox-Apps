@@ -1048,13 +1048,15 @@ pub(crate) const LOCKDOWN_PORT: u16 = 62078;
 const INSECURE_NOTIFICATION_PROXY_SERVICE: &str = "com.apple.mobile.insecure_notification_proxy";
 const NOTIF_REQUEST_PAIR: &str = "com.apple.mobile.lockdown.request_pair";
 const NOTIF_REQUEST_HOST_BUID: &str = "com.apple.mobile.lockdown.request_host_buid";
-const RETRY_INTERVAL_MILLIS: u64 = 4_000;
+const RETRY_INTERVAL_MILLIS: u64 = 1_800;
 const NOTIF_POLL_SLICE_MILLIS: u64 = 250;
 const RETRY_CHECK_MILLIS: u64 = 100;
 const MAXIMUM_STEP_TIMEOUT_MILLIS: u64 = 5_000;
 const MAXIMUM_TOTAL_TIMEOUT_MILLIS: u64 = 5 * 60_000;
 const MAX_PENDING_CACHE_ENTRIES: usize = 16;
 const PENDING_CACHE_TTL_NANOS: u64 = 10 * 60 * 1_000_000_000;
+const MAX_TRANSIENT_REMOTE_ERRORS: u32 = 6;
+const MAX_NOTIF_PROXY_OPEN_ATTEMPTS: u32 = 3;
 
 type PendingPairKey = (Vec<u8>, String, String);
 
@@ -1213,109 +1215,6 @@ fn validate_pair_request(label: &str, pair_record: &LockdownPairRecord) -> Resul
         ))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum VerifyOutcome {
-    Verified,
-    Unsupported,
-    PasswordProtected,
-    Rejected(String),
-    Transient,
-}
-
-fn verify_pair_record(
-    connector: &Arc<dyn DeviceConnector>,
-    label: &str,
-    record: &LockdownPairRecord,
-    deadline: &Deadline,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<VerifyOutcome, UsbError> {
-    check_cancelled(is_cancelled)?;
-    let Ok(rem) = deadline.remaining_millis() else {
-        return Ok(VerifyOutcome::Transient);
-    };
-    let validate_ms = 2_000u64.min(rem);
-    let mut validate_rejected: Option<String> = None;
-
-    // 1. Try ValidatePair first; fall through to StartSession on any non-DeviceUnavailable error
-    //    (ValidatePair is deprecated on newer iOS and may return InvalidHostID/EOF).
-    match connector.connect(LOCKDOWN_PORT, validate_ms) {
-        Ok(conn) => {
-            let ch = LockdownPlistChannel::new(conn);
-            if let Ok(vp) = validate_pair_request(label, record) {
-                match ch.request(&vp, validate_ms) {
-                    Ok(resp) => match error_code_or_none(&resp) {
-                        Ok(None) => return Ok(VerifyOutcome::Verified),
-                        Ok(Some(code)) if code == "PasswordProtected" => return Ok(VerifyOutcome::PasswordProtected),
-                        Ok(Some(code)) if code == "InvalidHostID" || code == "InvalidPairRecord" => {
-                            validate_rejected = Some(code);
-                        }
-                        Ok(Some(_)) | Err(_) => {}
-                    },
-                    Err(UsbError::DeviceUnavailable(e)) => return Err(UsbError::DeviceUnavailable(e)),
-                    Err(_) => {}
-                }
-            }
-        }
-        Err(UsbError::DeviceUnavailable(e)) => return Err(UsbError::DeviceUnavailable(e)),
-        Err(_) => {}
-    }
-
-    // 2. Confirm via StartSession (drop immediately without plaintext StopSession when TLS is enabled)
-    check_cancelled(is_cancelled)?;
-    let Ok(rem) = deadline.remaining_millis() else {
-        return Ok(VerifyOutcome::Transient);
-    };
-    let step_ms = 4_000u64.min(rem);
-    let conn = match connector.connect(LOCKDOWN_PORT, step_ms) {
-        Ok(c) => c,
-        Err(UsbError::DeviceUnavailable(e)) => return Err(UsbError::DeviceUnavailable(e)),
-        Err(_) => return Ok(VerifyOutcome::Transient),
-    };
-    let ch = LockdownPlistChannel::new(conn);
-    let req = LockdownPlistDict::new()
-        .with("Label", LockdownPlistValue::text(label))
-        .with("Request", LockdownPlistValue::text("StartSession"))
-        .with("HostID", LockdownPlistValue::text(record.host_id()))
-        .with("SystemBUID", LockdownPlistValue::text(record.system_buid()));
-    match ch.request(&req, step_ms) {
-        Ok(resp) => match error_code_or_none(&resp) {
-            Ok(None) => {
-                let ssl_on = resp
-                    .get("EnableSessionSSL")
-                    .and_then(LockdownPlistValue::as_boolean)
-                    .unwrap_or(false);
-                if ssl_on {
-                    drop(ch);
-                    return Ok(VerifyOutcome::Verified);
-                }
-                if let Some(sid) = resp.get("SessionID").and_then(LockdownPlistValue::as_text) {
-                    let stop = LockdownPlistDict::new()
-                        .with("Label", LockdownPlistValue::text(label))
-                        .with("Request", LockdownPlistValue::text("StopSession"))
-                        .with("SessionID", LockdownPlistValue::text(sid));
-                    let _ = ch.request(&stop, 1_000);
-                }
-                Ok(VerifyOutcome::Unsupported)
-            }
-            Ok(Some(code)) if code == "PasswordProtected" => Ok(VerifyOutcome::PasswordProtected),
-            Ok(Some(code)) if code == "InvalidHostID" || code == "InvalidPairRecord" => {
-                Ok(VerifyOutcome::Rejected(code))
-            }
-            Ok(Some(code)) if code == "InvalidRequest" => {
-                if let Some(rej) = validate_rejected {
-                    Ok(VerifyOutcome::Rejected(rej))
-                } else {
-                    Ok(VerifyOutcome::Unsupported)
-                }
-            }
-            Ok(Some(_)) => Ok(VerifyOutcome::Transient),
-            Err(_) => Ok(VerifyOutcome::Transient),
-        },
-        Err(UsbError::DeviceUnavailable(e)) => Err(UsbError::DeviceUnavailable(e)),
-        Err(_) => Ok(VerifyOutcome::Transient),
-    }
-}
-
 enum NotifWaitResult {
     RequestPair,
     RequestHostBuid,
@@ -1470,6 +1369,7 @@ impl LockdownPairingClient {
     connector: Arc<dyn DeviceConnector>,
     cache: Arc<PendingPairCacheStore>,
     retry_interval_millis: u64,
+    diag: Option<cars_core::Diag>,
 }
 
 impl LockdownPairingClient {
@@ -1478,6 +1378,16 @@ impl LockdownPairingClient {
             connector,
             cache: PendingPairCacheStore::global().clone(),
             retry_interval_millis: RETRY_INTERVAL_MILLIS,
+            diag: None,
+        }
+    }
+
+    pub fn with_diag(connector: Arc<dyn DeviceConnector>, diag: cars_core::Diag) -> Self {
+        Self {
+            connector,
+            cache: PendingPairCacheStore::global().clone(),
+            retry_interval_millis: RETRY_INTERVAL_MILLIS,
+            diag: Some(diag),
         }
     }
 
@@ -1496,6 +1406,17 @@ impl LockdownPairingClient {
             connector,
             cache,
             retry_interval_millis,
+            diag: None,
+        }
+    }
+
+    fn emit_diag_once(&self, last_tag: &mut String, tag: &str, msg: &str) {
+        if last_tag.as_str() != tag {
+            *last_tag = tag.to_owned();
+            tracing::info!("{msg}");
+            if let Some(d) = &self.diag {
+                d(msg);
+            }
         }
     }""",
     "pairing.rs struct fields",
@@ -1555,9 +1476,9 @@ replace_once(
         let mut regenerated_once = false;
         let mut last_was_password_protected = false;
         let mut notif_proxy: Option<InsecureNotificationProxy> = None;
-        let mut notif_proxy_attempted = false;
-        let mut silent_notif_windows = 0u32;
-        let mut probed_this_cycle = false;
+        let mut notif_open_attempts = 0u32;
+        let mut transient_remote_errors = 0u32;
+        let mut last_diag_tag = String::new();
         let mut attempt = 0u32;
 
         let map_timeout = |err: UsbError, was_locked: bool| -> UsbError {
@@ -1574,36 +1495,6 @@ replace_once(
                 return Err(map_timeout(err, last_was_password_protected));
             }
             attempt += 1;
-
-            // Only probe here if the previous wait phase did not already run a StartSession probe.
-            // Never discard `pair_record` on `PairProbeOutcome::Rejected` — an untrusted iPhone
-            // normally replies `InvalidHostID` to `StartSession` until the user completes Trust/passcode.
-            if let Some(rec) = &pair_record
-                && !probed_this_cycle
-                && (attempt >= 2 || reused_cached)
-            {
-                let probe_ms = step_timeout_millis(&deadline)
-                    .map_err(|e| map_timeout(e, last_was_password_protected))?
-                    .min(4_000);
-                match probe_pair_record(&self.connector, label, rec, probe_ms) {
-                    PairProbeOutcome::Valid => {
-                        check_cancelled(is_cancelled)?;
-                        tracing::info!("lockdown pair confirmed via StartSession/ValidatePair probe attempt={attempt}");
-                        if let Some(key) = &cache_key {
-                            self.cache.remove(key);
-                        }
-                        return Ok(PairedRecord {
-                            pair_record: rec.clone(),
-                            escrow_bag: None,
-                        });
-                    }
-                    PairProbeOutcome::PasswordProtected => {
-                        last_was_password_protected = true;
-                    }
-                    _ => {}
-                }
-            }
-            probed_this_cycle = false;
 
             let step_ms = step_timeout_millis(&deadline)
                 .map_err(|e| map_timeout(e, last_was_password_protected))?;
@@ -1625,6 +1516,11 @@ replace_once(
                     if code == "PasswordProtected" =>
                 {
                     last_was_password_protected = true;
+                    self.emit_diag_once(
+                        &mut last_diag_tag,
+                        "locked",
+                        "lockdown pair iPhone locked (PasswordProtected); awaiting unlock",
+                    );
                     drop(channel);
                     wait_for_retry_interval(self.retry_interval_millis, &deadline, is_cancelled)
                         .map_err(|err| map_timeout(err, last_was_password_protected))?;
@@ -1658,6 +1554,11 @@ replace_once(
                             if code == "PasswordProtected" =>
                         {
                             last_was_password_protected = true;
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                "locked",
+                                "lockdown pair iPhone locked (PasswordProtected); awaiting unlock",
+                            );
                             drop(channel);
                             wait_for_retry_interval(self.retry_interval_millis, &deadline, is_cancelled)
                                 .map_err(|err| map_timeout(err, last_was_password_protected))?;
@@ -1692,7 +1593,11 @@ replace_once(
                             PairProbeOutcome::Valid
                         ) {
                             check_cancelled(is_cancelled)?;
-                            tracing::info!("lockdown cached pending pair record already accepted by iPhone");
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                "cached-ok",
+                                "lockdown cached pending pair record already accepted by iPhone",
+                            );
                             if let Some(key) = &cache_key {
                                 self.cache.remove(key);
                             }
@@ -1706,6 +1611,23 @@ replace_once(
                 }
             };
 
+            // Subscribe insecure_notification_proxy BEFORE sending Pair so a quick Trust tap
+            // cannot fire request_pair before ObserveNotification is registered.
+            if notif_proxy.is_none()
+                && notif_open_attempts < MAX_NOTIF_PROXY_OPEN_ATTEMPTS
+                && !last_was_password_protected
+            {
+                notif_open_attempts += 1;
+                notif_proxy = InsecureNotificationProxy::open(&self.connector, label, &deadline, is_cancelled);
+                if notif_proxy.is_some() {
+                    self.emit_diag_once(
+                        &mut last_diag_tag,
+                        "notif-sub",
+                        "lockdown insecure_notification_proxy subscribed before Pair",
+                    );
+                }
+            }
+
             tracing::info!("lockdown pair attempt={attempt}");
             let step_ms = step_timeout_millis(&deadline)
                 .map_err(|e| map_timeout(e, last_was_password_protected))?;
@@ -1717,51 +1639,75 @@ replace_once(
                 Ok(response) => match error_code_or_none(&response)? {
                     None => {
                         let escrow_bag = optional_data(response.get("EscrowBag"))?;
-                        match verify_pair_record(&self.connector, label, &record, &deadline, is_cancelled)? {
-                            VerifyOutcome::Verified | VerifyOutcome::Unsupported => {
-                                check_cancelled(is_cancelled)?;
-                                if let Some(key) = &cache_key {
-                                    self.cache.remove(key);
-                                }
-                                return Ok(PairedRecord {
-                                    pair_record: record,
-                                    escrow_bag,
-                                });
-                            }
-                            VerifyOutcome::PasswordProtected => {
-                                last_was_password_protected = true;
-                                tracing::info!("lockdown pair verification saw PasswordProtected; waiting for unlock");
-                            }
-                            VerifyOutcome::Rejected(code) => {
-                                if let Some(key) = &cache_key {
-                                    self.cache.remove(key);
-                                }
-                                pair_record = None;
-                                reused_cached = false;
-                                if !regenerated_once {
-                                    regenerated_once = true;
-                                    tracing::info!("lockdown pair verification rejected ({code}); regenerating record");
-                                    continue;
-                                }
-                                return Err(LockdownPairingError::RemoteError { code }.into());
-                            }
-                            VerifyOutcome::Transient => {
-                                tracing::info!("lockdown pair verification transient error; retrying");
-                            }
+                        check_cancelled(is_cancelled)?;
+                        if let Some(key) = &cache_key {
+                            self.cache.remove(key);
                         }
+                        self.emit_diag_once(
+                            &mut last_diag_tag,
+                            "paired",
+                            &format!(
+                                "lockdown pair succeeded attempt={attempt} escrowBag={}",
+                                escrow_bag.is_some()
+                            ),
+                        );
+                        return Ok(PairedRecord {
+                            pair_record: record,
+                            escrow_bag,
+                        });
                     }
                     Some(code) => match code.as_str() {
                         "PairingDialogResponsePending" => {
                             last_was_password_protected = false;
+                            transient_remote_errors = 0;
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                "pending",
+                                "lockdown pair awaiting user Trust tap (PairingDialogResponsePending)",
+                            );
+                        }
+                        // On iOS 16/17/18/26 with ExtendedPairingErrors=true, once the user taps
+                        // "Trust" and enters the 6-digit passcode sheet to unlock SEP EscrowBag,
+                        // lockdownd returns EscrowLocked / PasscodeRequired / MCChallengeRequired.
+                        // Never abort or close USBMUX during passcode entry!
+                        "EscrowLocked" | "PasscodeRequired" | "MCChallengeRequired" => {
+                            last_was_password_protected = false;
+                            transient_remote_errors = 0;
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                &code,
+                                &format!("lockdown pair Trust tapped; awaiting iPhone passcode entry ({code})"),
+                            );
                         }
                         "PasswordProtected" => {
                             last_was_password_protected = true;
-                            tracing::info!("lockdown pair saw PasswordProtected attempt={attempt}; waiting for unlock");
+                            transient_remote_errors = 0;
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                "locked",
+                                "lockdown pair iPhone locked (PasswordProtected); awaiting unlock",
+                            );
+                        }
+                        "SavePairRecordFailed" | "SessionActive" => {
+                            transient_remote_errors += 1;
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                &code,
+                                &format!("lockdown pair transient remote busy ({code}) retry={transient_remote_errors}/{MAX_TRANSIENT_REMOTE_ERRORS}"),
+                            );
+                            if transient_remote_errors > MAX_TRANSIENT_REMOTE_ERRORS {
+                                return Err(LockdownPairingError::RemoteError { code }.into());
+                            }
                         }
                         "UserDeniedPairing" => {
                             if let Some(key) = &cache_key {
                                 self.cache.remove(key);
                             }
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                "denied",
+                                "lockdown pair user tapped Don't Trust (UserDeniedPairing)",
+                            );
                             return Err(LockdownPairingError::UserDeniedPairing.into());
                         }
                         "InvalidPairRecord" | "InvalidHostID" => {
@@ -1772,12 +1718,24 @@ replace_once(
                                 pair_record = None;
                                 reused_cached = false;
                                 regenerated_once = true;
-                                tracing::info!("lockdown pair saw {code}; clearing cache and regenerating");
+                                self.emit_diag_once(
+                                    &mut last_diag_tag,
+                                    "regen",
+                                    &format!("lockdown pair saw {code}; clearing cache and regenerating once"),
+                                );
+                                continue;
                             } else {
                                 return Err(LockdownPairingError::RemoteError { code }.into());
                             }
                         }
-                        _ => return Err(LockdownPairingError::RemoteError { code }.into()),
+                        _ => {
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                &code,
+                                &format!("lockdown pair remote error ({code})"),
+                            );
+                            return Err(LockdownPairingError::RemoteError { code }.into());
+                        }
                     },
                 },
                 Err(e) if is_transient_pairing_error(&e) => {
@@ -1786,20 +1744,24 @@ replace_once(
                 Err(e) => return Err(e),
             }
 
-            if !notif_proxy_attempted {
-                notif_proxy_attempted = true;
-                notif_proxy = InsecureNotificationProxy::open(&self.connector, label, &deadline, is_cancelled);
-            }
-
-            // Wait either via insecure_notification_proxy (preferred: avoids colliding with iOS 16/17/18 passcode pad)
-            // or gentle non-disruptive fallback polling.
+            // Wait for either instant request_pair notification (<50ms) OR one gentle retry_interval (1.8s),
+            // then directly resend Pair (since iOS lockdownd only commits the pair record upon receiving
+            // Pair after Trust + passcode approval — StartSession/ValidatePair cannot commit it).
+            let cycle_deadline = deadline_after_millis(self.retry_interval_millis);
             let mut should_send_pair = false;
             while !should_send_pair {
+                let cycle_rem = remaining_millis(cycle_deadline);
+                if cycle_rem == 0 {
+                    break;
+                }
                 if let Some(proxy) = &notif_proxy {
-                    match proxy.wait_event(self.retry_interval_millis, &deadline, is_cancelled) {
+                    match proxy.wait_event(cycle_rem, &deadline, is_cancelled) {
                         Ok(NotifWaitResult::RequestPair) => {
-                            silent_notif_windows = 0;
-                            probed_this_cycle = true;
+                            self.emit_diag_once(
+                                &mut last_diag_tag,
+                                "notif-pair",
+                                "lockdown notification_proxy received request_pair; sending Pair now",
+                            );
                             should_send_pair = true;
                         }
                         Ok(NotifWaitResult::RequestHostBuid) => {
@@ -1812,45 +1774,21 @@ replace_once(
                         }
                         Ok(NotifWaitResult::Closed) => {
                             notif_proxy = None;
-                            wait_for_retry_interval(self.retry_interval_millis, &deadline, is_cancelled)
-                                .map_err(|err| map_timeout(err, last_was_password_protected))?;
+                            let rem_sleep = remaining_millis(cycle_deadline);
+                            if rem_sleep > 0 {
+                                wait_for_retry_interval(rem_sleep, &deadline, is_cancelled)
+                                    .map_err(|err| map_timeout(err, last_was_password_protected))?;
+                            }
                             should_send_pair = true;
                         }
                         Ok(NotifWaitResult::Elapsed) => {
-                            silent_notif_windows += 1;
-                            if let Some(rec) = &pair_record {
-                                let probe_ms = step_timeout_millis(&deadline)
-                                    .map_err(|e| map_timeout(e, last_was_password_protected))?
-                                    .min(4_000);
-                                match probe_pair_record(&self.connector, label, rec, probe_ms) {
-                                    PairProbeOutcome::Valid => {
-                                        check_cancelled(is_cancelled)?;
-                                        tracing::info!("lockdown pair confirmed during notification wait");
-                                        if let Some(key) = &cache_key {
-                                            self.cache.remove(key);
-                                        }
-                                        return Ok(PairedRecord {
-                                            pair_record: rec.clone(),
-                                            escrow_bag: None,
-                                        });
-                                    }
-                                    PairProbeOutcome::PasswordProtected => {
-                                        last_was_password_protected = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if silent_notif_windows >= 5 {
-                                silent_notif_windows = 0;
-                                probed_this_cycle = true;
-                                should_send_pair = true;
-                            }
+                            should_send_pair = true;
                         }
                         Err(e) => return Err(map_timeout(e, last_was_password_protected)),
                     }
                 } else {
                     tracing::info!("lockdown trust pending; reconnecting before retry");
-                    wait_for_retry_interval(self.retry_interval_millis, &deadline, is_cancelled)
+                    wait_for_retry_interval(cycle_rem, &deadline, is_cancelled)
                         .map_err(|err| map_timeout(err, last_was_password_protected))?;
                     should_send_pair = true;
                 }
@@ -1991,6 +1929,17 @@ replace_once(
             ["SetValue", "GetValue:DevicePublicKey", "GetValue:WiFiAddress", "Pair"]
         );""",
     "pairing.rs test pairing_succeeds_after_one_pending_dialog",
+)
+
+replace_once(
+    "crates/cars-usb/src/lockdown/pairing.rs",
+    """        let pair = &log[3].1;""",
+    """        let pair = &log
+            .iter()
+            .find(|(_, request)| request_name(request) == "Pair")
+            .expect("first Pair request")
+            .1;""",
+    "pairing.rs test find first Pair request after pre-pair notification proxy",
 )
 
 replace_once(
@@ -2170,9 +2119,118 @@ replace_once(
         assert!(started.elapsed() < Duration::from_millis(3_000), "elapsed={:?}", started.elapsed());
         assert_eq!(paired.escrow_bag(), Some(&[1u8, 2, 3][..]));
         assert_eq!(pair_calls.load(Ordering::SeqCst), 2);
-        assert!(validate_calls.load(Ordering::SeqCst) >= 1);
+        // Pair success must return immediately without invoking deprecated ValidatePair
+        assert_eq!(validate_calls.load(Ordering::SeqCst), 0);
         let obs = observed.lock().clone();
         assert_eq!(obs, vec![NOTIF_REQUEST_PAIR.to_owned(), NOTIF_REQUEST_HOST_BUID.to_owned()]);
+    }
+
+    #[test]
+    fn escrow_locked_and_passcode_required_after_trust_tap_keep_polling_pair_and_succeed() {
+        const NOTIF_PORT: u16 = 52_101;
+        let pair_calls = Arc::new(AtomicUsize::new(0));
+        let pair_calls_ref = Arc::clone(&pair_calls);
+        let seen_certs = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen_ref = Arc::clone(&seen_certs);
+
+        let connector = ScriptedConnector::new(move |port, channel| {
+            if port == NOTIF_PORT {
+                for _ in 0..2 {
+                    let _ = channel.receive(5_000);
+                }
+                // User taps Trust quickly -> iOS fires request_pair once, then shows 6-digit passcode sheet
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = channel.send(&dict(vec![
+                    ("Command", text("RelayNotification")),
+                    ("Name", text(NOTIF_REQUEST_PAIR)),
+                ]));
+                // No second notification is emitted after the 6th digit is entered!
+                std::thread::sleep(Duration::from_millis(900));
+                return;
+            }
+            loop {
+                let Ok(req) = channel.receive(10_000) else { return };
+                let reply = match request_name(&req).as_str() {
+                    "SetValue" => dict(vec![("Request", text("SetValue"))]),
+                    "GetValue" => {
+                        let val = match req.get("Key").and_then(LockdownPlistValue::as_text) {
+                            Some("DevicePublicKey") => LockdownPlistValue::Data(device_public_key_pem().to_vec()),
+                            Some("WiFiAddress") => text("aa:bb:cc:dd:ee:ff"),
+                            _ => return,
+                        };
+                        dict(vec![("Request", text("GetValue")), ("Value", val)])
+                    }
+                    "StartService"
+                        if req.get("Service").and_then(LockdownPlistValue::as_text)
+                            == Some(INSECURE_NOTIFICATION_PROXY_SERVICE) =>
+                    {
+                        dict(vec![
+                            ("Request", text("StartService")),
+                            ("Port", LockdownPlistValue::Integer(i64::from(NOTIF_PORT))),
+                        ])
+                    }
+                    "Pair" => {
+                        if let Some(cert) = req
+                            .get("PairRecord")
+                            .and_then(LockdownPlistValue::as_dictionary)
+                            .and_then(|d| d.get("HostCertificate"))
+                            .and_then(LockdownPlistValue::as_data)
+                        {
+                            seen_ref.lock().push(cert.to_vec());
+                        }
+                        match pair_calls_ref.fetch_add(1, Ordering::SeqCst) {
+                            0 => error_reply("PairingDialogResponsePending"),
+                            1 => error_reply("EscrowLocked"),
+                            2 => error_reply("PasscodeRequired"),
+                            _ => dict(vec![("EscrowBag", LockdownPlistValue::Data(vec![9, 8, 7]))]),
+                        }
+                    }
+                    _ => error_reply("InvalidRequest"),
+                };
+                if channel.send(&reply).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let conn_dyn: Arc<dyn DeviceConnector> = connector.clone();
+        let paired = LockdownPairingClient::with_isolated_cache(conn_dyn, 120)
+            .pair("carplay", "HOST-ESCROW", "BUID-ESCROW", 10_000, &never)
+            .unwrap();
+        assert_eq!(paired.escrow_bag(), Some(&[9u8, 8, 7][..]));
+        assert_eq!(pair_calls.load(Ordering::SeqCst), 4);
+        assert!(started.elapsed() < Duration::from_secs(2), "elapsed={:?}", started.elapsed());
+        let certs = seen_certs.lock();
+        assert_eq!(certs.len(), 4);
+        assert!(certs.iter().all(|c| c == &certs[0]), "must keep same HostCertificate across EscrowLocked/PasscodeRequired");
+    }
+
+    #[test]
+    fn pair_success_returns_immediately_even_when_validate_pair_is_rejected() {
+        let pair_calls = Arc::new(AtomicUsize::new(0));
+        let pair_calls_ref = Arc::clone(&pair_calls);
+        let validate_calls = Arc::new(AtomicUsize::new(0));
+        let validate_calls_ref = Arc::clone(&validate_calls);
+        let (connector, _) = pairing_connector(Arc::new(move |_, req| match request_name(req).as_str() {
+            "Pair" => {
+                pair_calls_ref.fetch_add(1, Ordering::SeqCst);
+                dict(vec![("EscrowBag", LockdownPlistValue::Data(vec![4, 5, 6]))])
+            }
+            "ValidatePair" => {
+                validate_calls_ref.fetch_add(1, Ordering::SeqCst);
+                error_reply("InvalidPairRecord")
+            }
+            "StartSession" => error_reply("InvalidRequest"),
+            _ => standard_reply(req, dict(Vec::new())),
+        }));
+        let conn_dyn: Arc<dyn DeviceConnector> = connector.clone();
+        let paired = LockdownPairingClient::with_isolated_cache(conn_dyn, 100)
+            .pair("carplay", "HOST-NOVAL", "BUID-NOVAL", 10_000, &never)
+            .unwrap();
+        assert_eq!(paired.escrow_bag(), Some(&[4u8, 5, 6][..]));
+        assert_eq!(pair_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(validate_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -2261,7 +2319,7 @@ replace_once(
             _ => standard_reply(request, dict(Vec::new())),
         }));
         let err = LockdownPairingClient::with_cache(conn1, shared_cache.clone(), 120)
-            .pair("carplay", "HOST-REUSE", "BUID-REUSE", 250, &never)
+            .pair("carplay", "HOST-REUSE", "BUID-REUSE", 1_200, &never)
             .unwrap_err();
         assert!(matches!(err, UsbError::Pairing(LockdownPairingError::TimedOut)));
         assert!(!seen_certs.lock().is_empty());
@@ -2366,7 +2424,6 @@ replace_once(
         );
         connector.join();
         let seen = requests.lock().clone();
-        assert!(seen.contains(&"ValidatePair".to_owned()));
         assert!(seen.contains(&"StartSession".to_owned()));
         assert!(!seen.contains(&"StopSession".to_owned()), "must never send plaintext StopSession over TLS socket: {seen:?}");
     }
@@ -2506,13 +2563,16 @@ const PREFLIGHT_SETTLE_SLICE_MILLIS: u64 = 50;
 /// configuration (Config 4 or Config 3) before sending `0x52` or after `0x52` is rejected/unanswered.
 pub trait UsbmuxPreflightHandler {
     fn has_saved_pair_record(&self, serial: Option<&str>) -> Result<bool, UsbError>;
+    /// Runs USBMUX Lockdown probe/pairing on a pre-transition config.
+    /// Returns `Ok(true)` if a new pairing completed during this preflight,
+    /// or `Ok(false)` if an existing saved pair record was verified.
     fn run_usbmux_preflight(
         &self,
         serial: Option<&str>,
         pipe: Arc<dyn UsbPipe>,
         after_transition_failed: bool,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), UsbError>;
+    ) -> Result<bool, UsbError>;
 }""",
     "host.rs preflight trait and mode3 const",
 )
@@ -2632,6 +2692,7 @@ replace_once(
         let mut info = self.wait_for_iphone(timeouts.appear_millis, is_cancelled)?;
         let mut reenumeration_attempts: u32 = 0;
         let mut preflight_ran = false;
+        let mut preflight_freshly_paired = false;
         let mut allow_mode3_fallback = false;
         loop {
             check_cancelled(is_cancelled)?;
@@ -2689,7 +2750,7 @@ replace_once(
                     } else {
                         "USB CarPlay mode absent and no saved pair record; entering USBMUX Lockdown preflight"
                     });
-                    self.run_preflight_and_settle(
+                    let freshly = self.run_preflight_and_settle(
                         &mut info,
                         handle,
                         &configurations,
@@ -2699,6 +2760,7 @@ replace_once(
                         is_cancelled,
                     )?;
                     preflight_ran = true;
+                    preflight_freshly_paired = freshly;
                     allow_mode3_fallback = true;
                     reenumeration_attempts = 0;
                     continue;
@@ -2748,6 +2810,8 @@ replace_once(
                         handle.as_ref(),
                         &configurations,
                         allow_mode3_fallback,
+                        preflight_freshly_paired,
+                        configuration.is_some(),
                         is_cancelled,
                     ) {
                         Ok(()) => {
@@ -2761,6 +2825,10 @@ replace_once(
                             )?;
                         }
                         Err(error) => {
+                            if matches!(error, UsbError::Cancelled(_) | UsbError::DeviceUnavailable(_)) {
+                                handle.close();
+                                return Err(error);
+                            }
                             if !car_play_mode && usbmux_only.is_some() && !preflight_ran && preflight.is_some() {
                                 let Some(pf) = preflight else {
                                     handle.close();
@@ -2769,7 +2837,7 @@ replace_once(
                                 self.diagnostic(
                                     "USB transition rejected without CarPlay mode; entering Lockdown preflight before retrying 0x52",
                                 );
-                                self.run_preflight_and_settle(
+                                let freshly = self.run_preflight_and_settle(
                                     &mut info,
                                     handle,
                                     &configurations,
@@ -2779,6 +2847,7 @@ replace_once(
                                     is_cancelled,
                                 )?;
                                 preflight_ran = true;
+                                preflight_freshly_paired = freshly;
                                 allow_mode3_fallback = true;
                                 reenumeration_attempts = 0;
                                 continue;
@@ -2817,7 +2886,7 @@ replace_once(
         after_transition_failed: bool,
         appear_millis: u64,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), UsbError> {
+    ) -> Result<bool, UsbError> {
         let candidates: Vec<UsbConfigurationDesc> = IphoneCarPlayConfiguration::usbmux_only_candidates(configurations)
             .into_iter()
             .cloned()
@@ -2869,7 +2938,7 @@ replace_once(
         // Cleanly close preflight USBMUX pipe + USB device handle before settling & sending 0x52.
         preflight_dev.pipe.close();
         preflight_dev.device.close();
-        outcome?;
+        let freshly_paired = outcome?;
 
         // Settle ~300ms while respecting cancellation before sending 0x52.
         let mut remaining = PREFLIGHT_SETTLE_MILLIS;
@@ -2883,7 +2952,7 @@ replace_once(
         if let Ok(found) = self.wait_for_iphone(appear_millis.min(5_000), is_cancelled) {
             *info = found;
         }
-        Ok(())
+        Ok(freshly_paired)
     }""",
     "host.rs open_carplay_within_preflight",
 )
@@ -2927,14 +2996,43 @@ replace_once(
         })
     }
 
+    /// Waits briefly across cancellable 50ms slices after a `DeviceUnavailable` during `0x52`
+    /// so AMD Ryzen xHCI immediate D+/D- disconnect-on-accept re-enumeration (~400-1000ms) is
+    /// recognized seamlessly without dropping `preflight_paired`, while genuine unplug still
+    /// fails fast (<1.25s) and cancellation aborts within <=50ms.
+    fn wait_for_replacement_present(
+        &self,
+        info: &UsbDeviceInfo,
+        max_wait_millis: u64,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, UsbError> {
+        if self.replacement_present(info) {
+            return Ok(true);
+        }
+        let mut remaining = max_wait_millis;
+        while remaining > 0 {
+            check_cancelled(is_cancelled)?;
+            let slice = PREFLIGHT_SETTLE_SLICE_MILLIS.min(remaining);
+            std::thread::sleep(Duration::from_millis(slice));
+            remaining -= slice;
+            if self.replacement_present(info) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn request_car_play_reenumeration(
         &self,
         info: &UsbDeviceInfo,
         handle: &dyn UsbDeviceHandle,
         configurations: &[UsbConfigurationDesc],
         allow_mode3_fallback: bool,
+        freshly_paired: bool,
+        has_ncm_already: bool,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), UsbError> {
+        const REENUM_ACCEPT_WAIT_MILLIS: u64 = 1_200;
         let first_res = handle.control_in(
             USB_VENDOR_DEVICE_IN,
             CARPLAY_CONFIGURATION_REQUEST,
@@ -2946,7 +3044,7 @@ replace_once(
         let transferred = match first_res {
             Ok(ref bytes) if bytes.len() == VENDOR_RESPONSE_LENGTH => return Ok(()),
             Err(UsbError::DeviceUnavailable(msg)) => {
-                if self.replacement_present(info) {
+                if self.wait_for_replacement_present(info, REENUM_ACCEPT_WAIT_MILLIS, is_cancelled)? {
                     self.diagnostic("CarPlay 0x52 wIndex=4 saw DeviceUnavailable with re-enumerated replacement present");
                     return Ok(());
                 }
@@ -2954,78 +3052,95 @@ replace_once(
             }
             other => transferred_length(other),
         };
-        if allow_mode3_fallback {
-            // Retry 0x52 wIndex=4 once after ~700ms settle before downgrading to mode-3 wIndex=3,
-            // so a transient post-Trust EP0 stall doesn't prematurely downgrade to non-CarPlay NCM.
-            self.diagnostic("CarPlay 0x52 wIndex=4 rejected; retrying wIndex=4 once before mode-3 fallback");
-            let mut wait_rem = 700u64;
-            while wait_rem > 0 {
-                check_cancelled(is_cancelled)?;
-                let slice = PREFLIGHT_SETTLE_SLICE_MILLIS.min(wait_rem);
-                std::thread::sleep(Duration::from_millis(slice));
-                wait_rem -= slice;
-            }
-            if self.replacement_present(info) {
-                self.diagnostic("CarPlay 0x52 wIndex=4 triggered re-enumeration replacement during settle");
-                return Ok(());
-            }
-            if let Ok(devs) = self.discover()
-                && !devs.iter().any(|d| d.key == info.key)
-            {
-                return Err(UsbError::DeviceUnavailable(format!(
-                    "iPhone {} disconnected during 0x52 wIndex=4 settle",
-                    info.key
-                )));
-            }
-            match handle.control_in(
-                USB_VENDOR_DEVICE_IN,
-                CARPLAY_CONFIGURATION_REQUEST,
-                0,
-                CARPLAY_CONFIGURATION_INDEX,
-                VENDOR_RESPONSE_LENGTH,
-                CONTROL_TRANSFER_TIMEOUT_MILLIS,
-            ) {
-                Ok(bytes) if bytes.len() == VENDOR_RESPONSE_LENGTH => return Ok(()),
-                Err(UsbError::DeviceUnavailable(msg)) => {
-                    if self.replacement_present(info) {
-                        return Ok(());
-                    }
-                    return Err(UsbError::DeviceUnavailable(msg));
+        if allow_mode3_fallback || freshly_paired {
+            // Right after a fresh Trust/passcode approval, iOS iaptransportd may take 0.5-3.0s
+            // to digest the new Lockdown trust before accepting 0x52 wIndex=4. Retry wIndex=4
+            // patiently across cancellable backoff windows instead of prematurely downgrading.
+            let backoffs: &[u64] = if freshly_paired {
+                &[450, 700, 950, 1_200]
+            } else {
+                &[700]
+            };
+            for (idx, &wait_ms) in backoffs.iter().enumerate() {
+                self.diagnostic(&format!(
+                    "CarPlay 0x52 wIndex=4 rejected; retrying wIndex=4 retry={}/{} after {}ms",
+                    idx + 1,
+                    backoffs.len(),
+                    wait_ms
+                ));
+                let mut wait_rem = wait_ms;
+                while wait_rem > 0 {
+                    check_cancelled(is_cancelled)?;
+                    let slice = PREFLIGHT_SETTLE_SLICE_MILLIS.min(wait_rem);
+                    std::thread::sleep(Duration::from_millis(slice));
+                    wait_rem -= slice;
                 }
-                _ => {}
-            }
-            self.diagnostic("CarPlay 0x52 wIndex=4 retry rejected; trying mode-3 fallback wIndex=3");
-            match handle.control_in(
-                USB_VENDOR_DEVICE_IN,
-                CARPLAY_CONFIGURATION_REQUEST,
-                0,
-                CARPLAY_MODE3_CONFIGURATION_INDEX,
-                VENDOR_RESPONSE_LENGTH,
-                CONTROL_TRANSFER_TIMEOUT_MILLIS,
-            ) {
-                Ok(bytes) if bytes.len() == VENDOR_RESPONSE_LENGTH => return Ok(()),
-                Err(UsbError::DeviceUnavailable(msg)) => {
-                    if self.replacement_present(info) {
-                        return Ok(());
-                    }
-                    return Err(UsbError::DeviceUnavailable(msg));
+                if self.replacement_present(info) {
+                    self.diagnostic("CarPlay 0x52 wIndex=4 triggered re-enumeration replacement during settle");
+                    return Ok(());
                 }
-                _ => {}
+                if let Ok(devs) = self.discover()
+                    && !devs.iter().any(|d| d.key == info.key)
+                {
+                    return Err(UsbError::DeviceUnavailable(format!(
+                        "iPhone {} disconnected during 0x52 wIndex=4 settle",
+                        info.key
+                    )));
+                }
+                match handle.control_in(
+                    USB_VENDOR_DEVICE_IN,
+                    CARPLAY_CONFIGURATION_REQUEST,
+                    0,
+                    CARPLAY_CONFIGURATION_INDEX,
+                    VENDOR_RESPONSE_LENGTH,
+                    CONTROL_TRANSFER_TIMEOUT_MILLIS,
+                ) {
+                    Ok(bytes) if bytes.len() == VENDOR_RESPONSE_LENGTH => return Ok(()),
+                    Err(UsbError::DeviceUnavailable(msg)) => {
+                        if self.wait_for_replacement_present(info, REENUM_ACCEPT_WAIT_MILLIS, is_cancelled)? {
+                            return Ok(());
+                        }
+                        return Err(UsbError::DeviceUnavailable(msg));
+                    }
+                    _ => {}
+                }
             }
-            // Some xHCI controllers drop D+/D- when iOS accepts 0x52 wIndex=3; only treat as
-            // accepted if a replacement enumeration actually appears, otherwise fail fast on unplug.
-            std::thread::sleep(Duration::from_millis(150));
-            if self.replacement_present(info) {
-                self.diagnostic("CarPlay 0x52 wIndex=3 triggered re-enumeration replacement");
-                return Ok(());
-            }
-            if let Ok(devs) = self.discover()
-                && !devs.iter().any(|d| d.key == info.key)
-            {
-                return Err(UsbError::DeviceUnavailable(format!(
-                    "iPhone {} disconnected during 0x52 wIndex=3 transition",
-                    info.key
-                )));
+            // NEVER send 0x52 wIndex=3 to an iOS 17+ device that already exposes USBMUX+CDC-NCM
+            // (Config 5), as wIndex=3 switches into non-CarPlay CoreDevice NCM without ff.fd.01!
+            if allow_mode3_fallback && !has_ncm_already {
+                self.diagnostic("CarPlay 0x52 wIndex=4 retries exhausted on non-NCM device; trying last-resort wIndex=3");
+                match handle.control_in(
+                    USB_VENDOR_DEVICE_IN,
+                    CARPLAY_CONFIGURATION_REQUEST,
+                    0,
+                    CARPLAY_MODE3_CONFIGURATION_INDEX,
+                    VENDOR_RESPONSE_LENGTH,
+                    CONTROL_TRANSFER_TIMEOUT_MILLIS,
+                ) {
+                    Ok(bytes) if bytes.len() == VENDOR_RESPONSE_LENGTH => return Ok(()),
+                    Err(UsbError::DeviceUnavailable(msg)) => {
+                        if self.wait_for_replacement_present(info, REENUM_ACCEPT_WAIT_MILLIS, is_cancelled)? {
+                            return Ok(());
+                        }
+                        return Err(UsbError::DeviceUnavailable(msg));
+                    }
+                    _ => {}
+                }
+                // Some xHCI controllers drop D+/D- when iOS accepts 0x52 wIndex=3; only treat as
+                // accepted if a replacement enumeration actually appears, otherwise fail fast on unplug.
+                std::thread::sleep(Duration::from_millis(150));
+                if self.replacement_present(info) {
+                    self.diagnostic("CarPlay 0x52 wIndex=3 triggered re-enumeration replacement");
+                    return Ok(());
+                }
+                if let Ok(devs) = self.discover()
+                    && !devs.iter().any(|d| d.key == info.key)
+                {
+                    return Err(UsbError::DeviceUnavailable(format!(
+                        "iPhone {} disconnected during 0x52 wIndex=3 transition",
+                        info.key
+                    )));
+                }
             }
         }
         // iOS 12 and 15 reject this request even while unlocked, and a locked iPhone rejects it
@@ -3084,6 +3199,7 @@ pub struct DirectPreflight {
     pub system_buid: String,
     pub pair_timeout_millis: u64,
     pub on_pairing: Arc<dyn Fn() + Send + Sync>,
+    pub on_paired: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct DirectPreflightRunner<'a> {
@@ -3112,7 +3228,7 @@ impl UsbmuxPreflightHandler for DirectPreflightRunner<'_> {
         pipe: Arc<dyn UsbPipe>,
         after_transition_failed: bool,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), UsbError> {
+    ) -> Result<bool, UsbError> {
         check_cancelled(is_cancelled)?;
         let udid = serial.map(udid_from_serial);
         let records = (self.pair_records)(udid.as_deref())?;
@@ -3135,7 +3251,8 @@ impl UsbmuxPreflightHandler for DirectPreflightRunner<'_> {
                 match probe_pair_record(&connector, &self.preflight.label, &saved_record, 5_000) {
                     PairProbeOutcome::Valid => {
                         (self.diag)("wired preflight: saved Lockdown pair record verified over USBMUX config");
-                        return Ok(());
+                        (self.preflight.on_paired)();
+                        return Ok(false);
                     }
                     PairProbeOutcome::PasswordProtected => {
                         (self.diag)("wired preflight: iPhone is locked (PasswordProtected)");
@@ -3188,7 +3305,7 @@ impl UsbmuxPreflightHandler for DirectPreflightRunner<'_> {
         check_cancelled(is_cancelled)?;
         (self.preflight.on_pairing)();
         (self.diag)("wired preflight: starting Lockdown Pair over pre-transition USBMUX config");
-        let paired = LockdownPairingClient::new(connector).pair(
+        let paired = LockdownPairingClient::with_diag(connector, self.diag.clone()).pair(
             &self.preflight.label,
             &self.preflight.host_id,
             &self.preflight.system_buid,
@@ -3198,8 +3315,9 @@ impl UsbmuxPreflightHandler for DirectPreflightRunner<'_> {
         // Never overwrite pair records after cancellation (e.g. reset_trust / api_usb_recover race).
         check_cancelled(is_cancelled)?;
         records.save(paired.pair_record())?;
+        (self.preflight.on_paired)();
         (self.diag)("wired preflight: Lockdown pairing saved; closing preflight USBMUX before 0x52 transition");
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -3653,6 +3771,8 @@ replace_once(
         let memory = Arc::new(WiredSessionMemory::new());
         let pairing_notified = Arc::new(AtomicBool::new(false));
         let notified_ref = pairing_notified.clone();
+        let paired_notified = Arc::new(AtomicBool::new(false));
+        let paired_ref = paired_notified.clone();
         let pair_records = |udid: Option<&str>| {
             DirectPairRecords::new(store.path(), udid).map(|r| Arc::new(r) as Arc<dyn PairRecordSource>)
         };
@@ -3662,6 +3782,7 @@ replace_once(
             system_buid: "BUID-FOUR-CFG".into(),
             pair_timeout_millis: 15_000,
             on_pairing: Arc::new(move || notified_ref.store(true, Ordering::SeqCst)),
+            on_paired: Arc::new(move || paired_ref.store(true, Ordering::SeqCst)),
         };
 
         let attachment = attach_direct_with_preflight(
@@ -3675,6 +3796,7 @@ replace_once(
         .unwrap();
 
         assert!(pairing_notified.load(Ordering::SeqCst), "LinkStatus::Pairing callback must fire");
+        assert!(paired_notified.load(Ordering::SeqCst), "LinkStatus::ConnectingControl on_paired callback must fire");
         assert!(attachment.pair_records.load().unwrap().is_some(), "pair record saved during preflight");
         {
             let st = phone.state.lock();
@@ -3719,6 +3841,7 @@ replace_once(
             system_buid: "BUID-LOCKED".into(),
             pair_timeout_millis: 15_000,
             on_pairing: Arc::new(|| {}),
+            on_paired: Arc::new(|| {}),
         };
 
         let err = attach_direct_with_preflight(
@@ -3753,9 +3876,9 @@ replace_once(
             let st = phone.state.lock();
             assert!(st.trusted);
             assert!(st.reenumerated);
-            // wIndex=4 is retried once before falling back to mode-3 wIndex=3!
-            let tail = &st.control_52_indices[st.control_52_indices.len().saturating_sub(3)..];
-            assert_eq!(tail, &[4, 4, 3], "indices={:?}", st.control_52_indices);
+            // Freshly paired device retries wIndex=4 patiently (5 total tries) before last-resort wIndex=3 on non-NCM!
+            let tail = &st.control_52_indices[st.control_52_indices.len().saturating_sub(6)..];
+            assert_eq!(tail, &[4, 4, 4, 4, 4, 3], "indices={:?}", st.control_52_indices);
         }
         assert_eq!(attachment.pair_records.load().unwrap().unwrap().host_id(), "HOST-LOCKED");
         attachment.link.closer.close();
@@ -3833,6 +3956,7 @@ replace_once(
             system_buid: "BUID-IOS17".into(),
             pair_timeout_millis: 15_000,
             on_pairing: Arc::new(move || pf_flag.store(true, Ordering::SeqCst)),
+            on_paired: Arc::new(|| {}),
         };
 
         let attachment = attach_direct_with_preflight(
@@ -3955,6 +4079,7 @@ replace_once(
             system_buid: "BUID-CANCEL".into(),
             pair_timeout_millis: 15_000,
             on_pairing: Arc::new(|| {}),
+            on_paired: Arc::new(|| {}),
         };
         let started = Instant::now();
         let err = attach_direct_with_preflight(
@@ -4108,6 +4233,7 @@ replace_once(
             system_buid: "BUID-FLAKY".into(),
             pair_timeout_millis: 15_000,
             on_pairing: Arc::new(|| {}),
+            on_paired: Arc::new(|| {}),
         };
         let err = attach_direct_with_preflight(
             host,
@@ -4201,6 +4327,7 @@ replace_once(
             system_buid: "BUID-UNPLUG".into(),
             pair_timeout_millis: 15_000,
             on_pairing: Arc::new(|| {}),
+            on_paired: Arc::new(|| {}),
         };
         let started = Instant::now();
         let err = attach_direct_with_preflight(
@@ -4219,6 +4346,125 @@ replace_once(
         );
         assert!(started.elapsed() < Duration::from_secs(2), "stalled {:?}", started.elapsed());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fresh_post_trust_0x52_stalls_while_iaptransportd_settles_then_accepts_windex4_without_mode3_downgrade() {
+        // Untrusted iOS 17+ Config 5 (USBMUX+NCM without ff.fd.01) pairs in preflight, then rejects the
+        // first 2 0x52 wIndex=4 calls while iaptransportd settles, and accepts the 3rd wIndex=4 call.
+        // Must fire on_paired BEFORE 0x52 and NEVER downgrade to wIndex=3!
+        let phone = PreflightFakeIphone::new(false, false);
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reject_52_left = Arc::new(AtomicU64::new(2));
+
+        struct SettlingIos17Host {
+            phone: Arc<PreflightFakeIphone>,
+            reject_52_left: Arc<AtomicU64>,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl UsbHost for SettlingIos17Host {
+            fn devices(&self) -> Result<Vec<UsbDeviceInfo>, UsbError> {
+                let key = if self.phone.state.lock().reenumerated { "1-1.6" } else { "1-1.5" };
+                Ok(vec![UsbDeviceInfo {
+                    key: key.into(),
+                    vendor_id: 0x05ac,
+                    product_id: 0x12a8,
+                    serial: Some(SERIAL.into()),
+                    device_class: 0,
+                }])
+            }
+            fn open(&self, device: &UsbDeviceInfo) -> Result<Arc<dyn UsbDeviceHandle>, UsbError> {
+                self.phone.state.lock().open_handles += 1;
+                struct Dev {
+                    inner: PreflightFakeDevice,
+                    reject_52_left: Arc<AtomicU64>,
+                    events: Arc<Mutex<Vec<String>>>,
+                }
+                impl UsbDeviceHandle for Dev {
+                    fn info(&self) -> UsbDeviceInfo { self.inner.info() }
+                    fn configurations(&self) -> Result<Vec<UsbConfigurationDesc>, UsbError> {
+                        if self.inner.phone.state.lock().reenumerated {
+                            Ok(vec![ptp(), car_play(6, true)])
+                        } else {
+                            let mut cfg5 = car_play(5, true);
+                            cfg5.interfaces.retain(|i| !(i.class == 0xff && i.subclass == 0xfd));
+                            Ok(vec![ptp(), cfg5])
+                        }
+                    }
+                    fn active_configuration(&self) -> Result<u8, UsbError> { self.inner.active_configuration() }
+                    fn set_configuration(&self, v: u8) -> Result<(), UsbError> { self.inner.set_configuration(v) }
+                    fn control_in(&self, rt: u8, req: u8, val: u16, idx: u16, len: usize, to: u64) -> Result<Vec<u8>, UsbError> {
+                        if req == 0x52 {
+                            self.events.lock().push(format!("0x52:{idx}"));
+                            let left = self.reject_52_left.load(Ordering::SeqCst);
+                            if left > 0 && self.reject_52_left.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                                self.inner.phone.state.lock().control_52_indices.push(idx);
+                                return Err(UsbError::Protocol("iaptransportd settling".into()));
+                            }
+                        }
+                        self.inner.control_in(rt, req, val, idx, len, to)
+                    }
+                    fn control_out(&self, rt: u8, req: u8, val: u16, idx: u16, d: &[u8], to: u64) -> Result<(), UsbError> {
+                        self.inner.control_out(rt, req, val, idx, d, to)
+                    }
+                    fn claim_interface(&self, n: u8) -> Result<Arc<dyn UsbInterfaceHandle>, UsbError> {
+                        self.inner.claim_interface(n)
+                    }
+                    fn close(&self) { self.inner.close() }
+                }
+                Ok(Arc::new(Dev {
+                    inner: PreflightFakeDevice {
+                        phone: self.phone.clone(),
+                        info: device.clone(),
+                        closed: AtomicBool::new(false),
+                    },
+                    reject_52_left: self.reject_52_left.clone(),
+                    events: self.events.clone(),
+                }))
+            }
+        }
+
+        let host: Arc<dyn UsbHost> = Arc::new(SettlingIos17Host {
+            phone: phone.clone(),
+            reject_52_left,
+            events: events.clone(),
+        });
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+        let ev_pairing = events.clone();
+        let ev_paired = events.clone();
+        let pair_records = |udid: Option<&str>| {
+            DirectPairRecords::new(store.path(), udid).map(|r| Arc::new(r) as Arc<dyn PairRecordSource>)
+        };
+        let preflight = DirectPreflight {
+            label: "cars".into(),
+            host_id: "HOST-SETTLE".into(),
+            system_buid: "BUID-SETTLE".into(),
+            pair_timeout_millis: 15_000,
+            on_pairing: Arc::new(move || ev_pairing.lock().push("on_pairing".into())),
+            on_paired: Arc::new(move || ev_paired.lock().push("on_paired".into())),
+        };
+
+        let attachment = attach_direct_with_preflight(
+            host,
+            &pair_records,
+            options(10_000, &memory),
+            Some(preflight),
+            no_diag(),
+            &|| false,
+        )
+        .unwrap();
+
+        let ev = events.lock().clone();
+        assert_eq!(ev, vec!["on_pairing", "on_paired", "0x52:4", "0x52:4", "0x52:4"]);
+        {
+            let st = phone.state.lock();
+            assert_eq!(st.control_52_indices, vec![4, 4, 4]);
+            assert_eq!(st.selected_configs, vec![5, 6]);
+        }
+        attachment.link.closer.close();
+        assert_eq!(phone.state.lock().open_handles, 0);
+        assert_eq!(phone.state.lock().claimed_ifaces, 0);
     }
 }""",
     "direct.rs preflight + mode3 tests",
@@ -4313,12 +4559,14 @@ replace_once(
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<WiredAttachment, SessionError> {
         let status_cb = on_status.clone();
+        let status_cb_paired = on_status.clone();
         let preflight = DirectPreflight {
             label: LOCKDOWN_LABEL.to_owned(),
             host_id: host_ids.host_id.clone(),
             system_buid: host_ids.system_buid.clone(),
             pair_timeout_millis,
             on_pairing: Arc::new(move || status_cb(LinkStatus::Pairing)),
+            on_paired: Arc::new(move || status_cb_paired(LinkStatus::ConnectingControl)),
         };
         Ok(attach_direct_with_preflight(
             self.host.clone(),

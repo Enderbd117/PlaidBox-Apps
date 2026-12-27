@@ -480,43 +480,6 @@ impl ResilientTeslaUsbDevice {
             .map(|devs| devs.iter().any(|d| d.key == key && d.vendor_id == 0x05ac))
             .unwrap_or(false)
     }
-
-    /// Distinguishes a genuine `0x52` disconnect-on-accept (iPhone drops D+/D- and re-enumerates
-    /// under a new bus:dev key within ~1-4s) from a physical cable unplug or phone swap so
-    /// unplugging mid-`0x52` fails fast instead of hanging 30s in `wait_for_reenumeration`.
-    fn wait_for_apple_reenum(
-        &self,
-        old_key: &str,
-        expected_serial: Option<&str>,
-        max_wait: Duration,
-    ) -> bool {
-        let deadline = Instant::now() + max_wait;
-        loop {
-            let serial_map = authorize_and_read_apple_sysfs();
-            if let Ok(devs) = self.host.devices() {
-                for d in devs {
-                    if d.vendor_id != 0x05ac || d.key == old_key {
-                        continue;
-                    }
-                    let cand_serial = d
-                        .serial
-                        .as_deref()
-                        .or_else(|| serial_map.get(&d.key).map(String::as_str));
-                    match (expected_serial, cand_serial) {
-                        (Some(exp), Some(got)) if got != exp => {
-                            // Unrelated iPhone sharing the USB hub — keep scanning for our phone.
-                            continue;
-                        }
-                        _ => return true,
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-    }
 }
 
 fn is_transient_usb_err(err: &UsbError) -> bool {
@@ -578,11 +541,11 @@ impl UsbDeviceHandle for ResilientTeslaUsbDevice {
         length: usize,
         timeout_millis: u64,
     ) -> Result<Vec<u8>, UsbError> {
-        // Apple CarPlay USB role-switch request: 0xc0, 0x52, wValue=0, wIndex=4 (CarPlay) or 3 (CDC-NCM fallback)
+        // Apple CarPlay USB role-switch request: 0xc0, 0x52, wValue=0, wIndex=4 (CarPlay) or 3 (CDC-NCM fallback).
+        // Retry cadence, cancellation, and re-enumeration detection are owned by `IphoneUsbHost` in `host.rs`;
+        // here we only normalize zero-length success and surface immediate detach as `DeviceUnavailable`.
         if request_type == 0xc0 && request == 0x52 && (index == 0x0004 || index == 0x0003) {
-            let dev_info = self.inner.info();
-            let key = dev_info.key;
-            let expected_serial = dev_info.serial;
+            let key = self.inner.info().key;
             let req_to = timeout_millis.max(1_500);
             match self.inner.control_in(request_type, request, value, index, length, req_to) {
                 Ok(bytes) => {
@@ -591,63 +554,16 @@ impl UsbDeviceHandle for ResilientTeslaUsbDevice {
                     }
                     return Ok(bytes);
                 }
-                Err(first_err) => {
-                    // On AMD Ryzen xHCI, iPhone often drops D+/D- immediately upon accepting 0x52
-                    // to re-enumerate into CarPlay NCM mode, causing usbfs to return -ENODEV/-EPROTO.
-                    std::thread::sleep(Duration::from_millis(200));
+                Err(err) => {
                     if !self.key_still_attached(&key) {
-                        if self.wait_for_apple_reenum(
-                            &key,
-                            expected_serial.as_deref(),
-                            Duration::from_millis(4_500),
-                        ) {
-                            (self.on_log)(format!(
-                                "[有线 USB] 检测到 iPhone 已接受模式切换 (0x52/mode={index}) 并完成重枚举，正在接入 NCM 通道..."
-                            ));
-                            return Ok(vec![0u8]);
-                        }
-                        (self.on_log)(format!(
-                            "[有线 USB] 发送 0x52 (mode={index}) 后设备已断开且未重枚举，判定为数据线拔出"
-                        ));
                         return Err(UsbError::DeviceUnavailable(format!(
-                            "iPhone disconnected during 0x52 mode={index} transition: {first_err}"
+                            "iPhone detached during 0x52 mode={index} transition: {err}"
                         )));
                     }
-                    // Device stayed attached: retry once to clear transient udev/gvfs EP0 contention
-                    std::thread::sleep(Duration::from_millis(150));
-                    match self.inner.control_in(request_type, request, value, index, length, req_to) {
-                        Ok(bytes) => {
-                            if bytes.is_empty() {
-                                return Ok(vec![0u8]);
-                            }
-                            return Ok(bytes);
-                        }
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_millis(180));
-                            if !self.key_still_attached(&key) {
-                                if self.wait_for_apple_reenum(
-                                    &key,
-                                    expected_serial.as_deref(),
-                                    Duration::from_millis(4_500),
-                                ) {
-                                    (self.on_log)(format!(
-                                        "[有线 USB] iPhone 已完成 CarPlay USB 重枚举 (0x52/mode={index})，正在接入..."
-                                    ));
-                                    return Ok(vec![0u8]);
-                                }
-                                (self.on_log)(format!(
-                                    "[有线 USB] 重试 0x52 (mode={index}) 后设备已拔出，退出等待"
-                                ));
-                                return Err(UsbError::DeviceUnavailable(format!(
-                                    "iPhone disconnected after 0x52 mode={index} retry: {first_err}"
-                                )));
-                            }
-                            (self.on_log)(format!(
-                                "[有线 USB] 切换指令 0x52 (mode={index}) 暂未被接受 ({first_err})，将交由 USBMUX Lockdown 预检检查信任与解锁状态"
-                            ));
-                            return Err(first_err);
-                        }
-                    }
+                    (self.on_log)(format!(
+                        "[有线 USB] 切换指令 0x52 (mode={index}) 暂未被接受 ({err})"
+                    ));
+                    return Err(err);
                 }
             }
         }
@@ -1122,8 +1038,9 @@ impl AppState {
         let ss = ts % 60;
         let line = format!("[{hh:02}:{mm:02}:{ss:02}] {s}");
         tracing::info!("{line}");
+        append_handshake_log(&line);
         let mut q = self.logs.lock();
-        if q.len() >= 80 {
+        if q.len() >= 120 {
             q.pop_front();
         }
         q.push_back(line);
@@ -2019,7 +1936,9 @@ impl PairRecordSource for ResilientPairRecords {
             Err(err) if is_pairrecord_corrupt_err(&err) => {
                 self.warn_corrupt(self.primary.path(), &err);
                 quarantine_or_remove_corrupt_pairrecord(self.primary.path());
-                return Ok(None);
+                if self.udid.is_some() {
+                    return Ok(None);
+                }
             }
             Err(err) => return Err(err),
         }
@@ -2044,15 +1963,24 @@ impl PairRecordSource for ResilientPairRecords {
                 }
             }
         } else if let Ok(rd) = fs::read_dir(&self.dir) {
-            let mut candidates: Vec<PathBuf> = rd
+            let mut candidates: Vec<(SystemTime, PathBuf)> = rd
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("pairrecord"))
+                .map(|p| {
+                    let mtime = p
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    (mtime, p)
+                })
                 .collect();
-            if candidates.len() == 1
-                && let Some(path) = candidates.pop()
-                && let Ok(bytes) = fs::read(&path)
-            {
+            // Sort newest-modified first so a freshly saved record is found even if USB serial is transiently None
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, path) in candidates {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
                 match LockdownPairRecord::restore_stored(&bytes) {
                     Ok(rec) => return Ok(Some(rec)),
                     Err(err) => {
@@ -2664,6 +2592,193 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         lockdown_records,
         logs: st.logs.lock().iter().cloned().collect(),
     })
+}
+
+pub(crate) fn redact_diag_line(line: &str) -> String {
+    // Scrub private key blocks completely if ever surfaced in an error log
+    if line.contains("PRIVATE KEY") {
+        return "[REDACTED_PRIVATE_KEY]".to_owned();
+    }
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        // 1. Scrub passphrase= / psk= values (byte-slice compare to stay UTF-8 safe on Chinese logs)
+        let at_key_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_key_boundary {
+            let matched_key = if i + 11 <= len && bytes[i..i + 11].eq_ignore_ascii_case(b"passphrase=") {
+                Some(11)
+            } else if i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"psk=") {
+                Some(4)
+            } else {
+                None
+            };
+            if let Some(klen) = matched_key {
+                out.push_str(&line[i..i + klen]);
+                out.push_str("***");
+                i += klen;
+                if i < len && matches!(bytes[i], b'"' | b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < len && bytes[i] != quote {
+                        i += 1;
+                    }
+                    if i < len && bytes[i] == quote {
+                        i += 1;
+                    }
+                } else {
+                    while i < len
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b',' | b';' | b')' | b']' | b'"' | b'\'')
+                    {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 2. Scrub 6-octet MAC addresses (XX:XX:XX:XX:XX:XX) without touching [HH:MM:SS] or VID:PID
+        if i + 17 <= len
+            && (i == 0 || (!bytes[i - 1].is_ascii_hexdigit() && bytes[i - 1] != b':'))
+            && (i + 17 == len || (!bytes[i + 17].is_ascii_hexdigit() && bytes[i + 17] != b':'))
+            && (0..6).all(|g| {
+                let off = i + g * 3;
+                bytes[off].is_ascii_hexdigit()
+                    && bytes[off + 1].is_ascii_hexdigit()
+                    && (g == 5 || bytes[off + 2] == b':')
+            })
+        {
+            out.push_str(&line[i..i + 5]);
+            out.push_str(":**:**:**:");
+            out.push_str(&line[i + 15..i + 17]);
+            i += 17;
+            continue;
+        }
+
+        // 3. Scrub Apple UDIDs at hex-token boundaries (does not greedily absorb adjacent word-)
+        if bytes[i].is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_hexdigit()) {
+            // 3a. Modern 8-16 hyphenated UDID (e.g. 00008110-0011223344556677)
+            if i + 25 <= len
+                && bytes[i + 8] == b'-'
+                && bytes[i..i + 8].iter().all(|b| b.is_ascii_hexdigit())
+                && bytes[i + 9..i + 25].iter().all(|b| b.is_ascii_hexdigit())
+                && (i + 25 == len || !bytes[i + 25].is_ascii_hexdigit())
+            {
+                out.push_str(&line[i..i + 6]);
+                out.push_str("***");
+                out.push_str(&line[i + 21..i + 25]);
+                i += 25;
+                continue;
+            }
+            // 3b. Pure 24-hex or 40-hex UDID/serial
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let hex_len = j - i;
+            if hex_len == 24 || hex_len == 40 {
+                out.push_str(&line[i..i + 6]);
+                out.push_str("***");
+                out.push_str(&line[j - 4..j]);
+                i = j;
+                continue;
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap_or('?');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn append_handshake_log(line: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    const LOG_DIR: &str = "/run/appstore/services/carplay.native";
+    const LOG_PATH: &str = "/run/appstore/services/carplay.native/handshake.log";
+    const LOG_OLD: &str = "/run/appstore/services/carplay.native/handshake.log.1";
+    const MAX_BYTES: u64 = 32 * 1024;
+    static FILE_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let _g = FILE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    if let Ok(meta) = fs::symlink_metadata(LOG_DIR) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+    } else if fs::create_dir_all(LOG_DIR).is_err() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(LOG_PATH) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.len() >= MAX_BYTES && fs::rename(LOG_PATH, LOG_OLD).is_err() {
+            let _ = fs::remove_file(LOG_PATH);
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    if let Ok(mut f) = opts.open(LOG_PATH) {
+        if f.metadata().map(|m| m.len() >= MAX_BYTES).unwrap_or(false) {
+            let _ = f.set_len(0);
+        }
+        let clean = redact_diag_line(line);
+        let _ = writeln!(f, "{clean}");
+    }
+}
+
+async fn api_diag(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let st_bg = st.clone();
+    let (phase, phase_zh, connected_transport, lockdown_records, usb_iphones, usb_bus_devices, logs) =
+        tokio::task::spawn_blocking(move || {
+            let (phase, phase_zh, connected_transport) = st_bg.phase_state.read().snapshot();
+            let lockdown_records = count_lockdown_pair_records(&st_bg.data_dir);
+            let mfi_st = st_bg.mfi.status();
+            let wireless_probe = probe_tesla_wireless();
+            let car_ap = st_bg.car_ap.status();
+            let (usb_bus_devices, _, _) = inspect_usb_bus(
+                &phase,
+                &phase_zh,
+                mfi_st.ready,
+                lockdown_records > 0,
+                &wireless_probe,
+                &car_ap,
+            );
+            let usb_iphones = list_usb_iphones();
+            let logs: Vec<String> = st_bg.logs.lock().iter().map(|l| redact_diag_line(l)).collect();
+            (
+                phase,
+                phase_zh,
+                connected_transport,
+                lockdown_records,
+                usb_iphones,
+                usb_bus_devices,
+                logs,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let (phase, phase_zh, connected_transport) = st.phase_state.read().snapshot();
+            (phase, phase_zh, connected_transport, 0, Vec::new(), Vec::new(), Vec::new())
+        });
+
+    Json(serde_json::json!({
+        "ok": true,
+        "version": VERSION,
+        "phase": phase,
+        "phase_zh": phase_zh,
+        "connected_transport": connected_transport,
+        "lockdown_paired": lockdown_records > 0,
+        "lockdown_records": lockdown_records,
+        "usb_iphones": usb_iphones,
+        "usb_bus_devices": usb_bus_devices,
+        "logs": logs,
+    }))
 }
 
 async fn api_usb_recover(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -3884,6 +3999,7 @@ async fn async_main() {
     let app = Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/status", get(api_status))
+        .route("/api/diag", get(api_diag))
         .route("/api/usb/recover", post(api_usb_recover))
         .route("/api/mfi/status", get(api_mfi_status))
         .route("/api/mfi/scan-usb", post(api_mfi_scan_usb))

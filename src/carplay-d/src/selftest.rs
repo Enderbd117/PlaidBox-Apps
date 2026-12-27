@@ -631,11 +631,24 @@ fn selftest_pair_records() -> Result<(), String> {
         return Err("legacy iphone.pairrecord was not removed after atomic migration".to_owned());
     }
 
-    // 5. Multi-phone isolation: with 2 distinct <udid>.pairrecord files, udid=None must return Ok(None)
+    // 5. Multi-phone udid=None fallback: with 2 valid <udid>.pairrecord files, returns the newest-modified valid one
+    std::thread::sleep(Duration::from_millis(25));
+    let newer_rec = LockdownPairRecord::restore(
+        "HOST-TEST-NEWEST",
+        "BUID-TEST-NEWEST",
+        "aa:bb:cc:dd:ee:02",
+        b"synthetic-pub-key-2",
+        b"synthetic-dev-cert-2",
+        b"synthetic-host-key-2",
+        b"synthetic-host-cert-2",
+        b"synthetic-root-key-2",
+        b"synthetic-root-cert-2",
+    )
+    .map_err(|e| format!("restore newer pairrecord: {e}"))?;
     let pr_second = ResilientPairRecords::new(&ldir, Some("UDID-MIG-02"), None)
         .map_err(|e| format!("new pr_second: {e}"))?;
     pr_second
-        .save(&valid_rec)
+        .save(&newer_rec)
         .map_err(|e| format!("save second pairrecord: {e}"))?;
     if count_lockdown_pair_records(&root) != 2 {
         return Err(format!(
@@ -644,8 +657,19 @@ fn selftest_pair_records() -> Result<(), String> {
         ));
     }
     match pr3.load() {
-        Ok(None) => {}
-        other => return Err(format!("multi-phone udid=None expected Ok(None), got {other:?}")),
+        Ok(Some(rec)) if rec.host_id() == "HOST-TEST-NEWEST" => {}
+        other => return Err(format!("multi-phone udid=None expected newest record HOST-TEST-NEWEST, got {other:?}")),
+    }
+
+    // 6. Corrupt legacy iphone.pairrecord with udid=None must quarantine iphone.pairrecord and still fall through to newest valid <udid>.pairrecord
+    std::fs::write(ldir.join("iphone.pairrecord"), b"CORRUPT_LEGACY_PLIST")
+        .map_err(|e| format!("write corrupt iphone.pairrecord: {e}"))?;
+    match pr3.load() {
+        Ok(Some(rec)) if rec.host_id() == "HOST-TEST-NEWEST" => {}
+        other => return Err(format!("corrupt iphone.pairrecord blocked udid=None fallback: {other:?}")),
+    }
+    if ldir.join("iphone.pairrecord").exists() {
+        return Err("corrupt iphone.pairrecord was not quarantined during udid=None fallback".to_owned());
     }
     Ok(())
 }
@@ -854,13 +878,55 @@ fn selftest_media_sink_reset() -> Result<(), String> {
     Ok(())
 }
 
+fn selftest_diag_redaction() -> Result<(), String> {
+    use crate::redact_diag_line;
+    // 0. UTF-8 Chinese startup log line must never panic
+    let s0 = redact_diag_line("[16:43:02] PlaidBox carplay-d v1.0.16 启动 (pid=1234)");
+    if !s0.contains("启动") || !s0.contains("[16:43:02]") {
+        return Err(format!("Chinese startup log damaged: {s0}"));
+    }
+    // 1. Hyphen-adjacent 8-16 UDIDs (both prefix and suffix)
+    let s1 = redact_diag_line("[16:43:02] id-00008110-0011223344556677 UDID-00008110-0011223344556677-corrupt");
+    if s1.contains("001122334455") || !s1.contains("[16:43:02]") || !s1.contains("000081***6677") {
+        return Err(format!("UDID redaction failed: {s1}"));
+    }
+    // 2. 40-hex & 24-hex UDIDs
+    let s2 = redact_diag_line("serial=0123456789abcdef0123456789abcdef01234567 raw=000081100011223344556677");
+    if s2.contains("89abcdef0123") || s2.contains("001122334455") {
+        return Err(format!("hex UDID leaked: {s2}"));
+    }
+    // 3. MAC addresses scrubbed while Chinese text, VID:PID, and timestamps preserved
+    let s3 = redact_diag_line("[16:43:02] [无线蓝牙] 已配对 iPhone AA:BB:CC:DD:EE:FF usb=05ac:12a8 hostMac=02:11:22:33:44:55");
+    if s3.contains("AA:BB:CC:DD:EE:FF") || s3.contains("02:11:22:33:44:55")
+        || !s3.contains("AA:BB:**:**:**:FF") || !s3.contains("05ac:12a8") || !s3.contains("[16:43:02]")
+    {
+        return Err(format!("MAC redaction failed: {s3}"));
+    }
+    // 4. PEM private key and both unquoted & quoted passphrase/psk scrubbed
+    let pem_sample = format!("err: -----BEGIN EC {} {}----- MIGHAgEAMBMG...", "PRIVATE", "KEY");
+    if redact_diag_line(&pem_sample) != "[REDACTED_PRIVATE_KEY]" {
+        return Err("PEM private key was not redacted".to_owned());
+    }
+    let s5 = redact_diag_line(
+        "hostapd passphrase=SuperSecret123, psk=deadbeef99 wpa psk=\"QuotedSecret456\" passphrase='Single Quoted 789' ok=true",
+    );
+    if s5.contains("SuperSecret123") || s5.contains("deadbeef99")
+        || s5.contains("QuotedSecret456") || s5.contains("Single Quoted 789")
+        || !s5.contains("ok=true")
+    {
+        return Err(format!("secret leaked in diag line: {s5}"));
+    }
+    Ok(())
+}
+
 /// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`),
 /// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict, corrupt pairrecord
-/// self-heal, wired-priority phase arbitration, media sink reset, and `1.0.15` version invariants.
+/// self-heal, wired-priority phase arbitration, media sink reset, diag redaction, and `1.0.16` version invariants.
 pub fn run_cli_selftest() -> Result<String, String> {
-    if VERSION != "1.0.15" {
-        return Err(format!("expected carplay-d VERSION 1.0.15, got {VERSION}"));
+    if VERSION != "1.0.16" {
+        return Err(format!("expected carplay-d VERSION 1.0.16, got {VERSION}"));
     }
+    selftest_diag_redaction().map_err(|e| format!("diag redaction selftest failed: {e}"))?;
     selftest_pair_records().map_err(|e| format!("pairrecord selftest failed: {e}"))?;
     selftest_phase_arbiter().map_err(|e| format!("phase arbiter selftest failed: {e}"))?;
     selftest_media_sink_reset().map_err(|e| format!("media sink reset selftest failed: {e}"))?;
@@ -879,8 +945,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_is_1_0_15() {
-        assert_eq!(VERSION, "1.0.15");
+    fn version_is_1_0_16() {
+        assert_eq!(VERSION, "1.0.16");
     }
 
     #[test]
@@ -896,6 +962,11 @@ mod tests {
     #[test]
     fn media_sink_clears_stale_param_sets_and_orphan_deltas() {
         assert_eq!(selftest_media_sink_reset(), Ok(()));
+    }
+
+    #[test]
+    fn diag_redaction_scrubs_udid_mac_pem_and_psk_preserving_timestamps_and_vidpid() {
+        assert_eq!(selftest_diag_redaction(), Ok(()));
     }
 }
 

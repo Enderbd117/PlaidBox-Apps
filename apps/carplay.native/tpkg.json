@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.15",
+  "version": "1.0.16",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#3e6ae1,#1d4ed8)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.15 全面修复有线 USB CarPlay 信任弹窗与信任后拉起流程，并大幅加固音视频与连接稳定性：① 有线信任预检修复：当未信任/初始模式 iPhone 拒绝 0x52 切换时，自动切至 USBMUX 通道发起 Lockdown 配对，彻底解决有线插线不弹「信任此电脑」问题；② 信任后自动续接：改进 Lockdown 配对与锁屏密码等待（支持通知代理 + 温和轮询 + 损坏记录自愈），信任完成后自动完成 0x52 模式切换与 carkit 重试，无需拔线即刻进入 CarPlay；③ 有线/无线共存仲裁修复：有线握手、信任确认与投屏期间锁定有线优先状态，防止无线轮询覆盖提示或干扰连接；④ 界面与流媒体稳定性加固：保留 Tesla 原厂极简日夜外观，新增有线解锁/三步信任/握手清晰引导与防连点快捷恢复，加入 WebCodecs 解码器自愈、切回页面瞬时关键帧恢复、/ws 断流看门狗平滑重连、AudioWorklet 边界样本加固及触控防粘连。",
+  "changelog": "v1.0.16 彻底根治有线 CarPlay 点击「信任」并输入密码后仍卡在信任引导页不跳转的问题：① 修复 iOS 16/17/18/26 输密码解锁 SEP 期间返回的 EscrowLocked / PasscodeRequired / MCChallengeRequired 被误判为致命错误而断链重连的根因；② 提前订阅 notification_proxy 并在静默期以 1.8 秒节奏直接重发同证书 Pair（消除 23 秒假探测死区），同时移除易误杀新证书的多余 ValidatePair 二次校验；③ 信任落盘瞬间立即切入「已信任 · 正在拉起 CarPlay 画面」状态，严禁 iOS 17+ 在刚信任后的短暂缓冲期误降级至无 CarPlay 的 wIndex=3 模式，改用 3 秒级 wIndex=4 退避重试；④ 加固多台 iPhone 混用下的配对记录回退，并新增 /api/diag 与脱敏握手日志落盘便于定位。",
   "compatibility": {
     "platforms": [
       "infoz"
