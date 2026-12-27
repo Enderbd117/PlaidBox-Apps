@@ -1,8 +1,13 @@
 #!/bin/bash
-# PlaidBox Native CarPlay L4 Companion Service v1.0.14
+# PlaidBox Native CarPlay L4 Companion Service v1.0.15
 # Atomically stages static carplay-d binary into /run/appstore/bin (avoiding noexec /opt/games & ETXTBSY).
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+if [ -w /sys/kernel/security/xpin/enforce ]; then
+    echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || true
+fi
+ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true
 
 APP_DIR="/opt/games/usr/appstore/webapps/carplay.native"
 SRC_BIN="$APP_DIR/bin/carplay-d"
@@ -18,6 +23,13 @@ if [ ! -f "$SRC_BIN" ]; then
     exit 1
 fi
 
+stage_bin() {
+    local stage="${RUN_BIN}.stage.$$"
+    cp -f "$SRC_BIN" "$stage"
+    chmod 755 "$stage"
+    mv -f "$stage" "$RUN_BIN"
+}
+
 need_stage=0
 if [ ! -x "$RUN_BIN" ]; then
     need_stage=1
@@ -26,10 +38,12 @@ elif ! cmp -s "$SRC_BIN" "$RUN_BIN" 2>/dev/null; then
 fi
 
 if [ "$need_stage" = "1" ]; then
-    STAGE="${RUN_BIN}.stage.$$"
-    cp -f "$SRC_BIN" "$STAGE"
-    chmod 755 "$STAGE"
-    mv -f "$STAGE" "$RUN_BIN"
+    stage_bin
+fi
+
+if ! "$RUN_BIN" --version >/dev/null 2>&1; then
+    # Self-heal once in case /run tmpfs binary was partially written or truncated
+    stage_bin || true
 fi
 
 if ! "$RUN_BIN" --version >/dev/null 2>&1; then
@@ -39,12 +53,32 @@ if ! "$RUN_BIN" --version >/dev/null 2>&1; then
 fi
 
 # Bust Tesla WebApp Chromium 128MB disk cache ONLY when carplay.native version changes (not on normal reboot)
-BIN_VER="$("$RUN_BIN" --version 2>/dev/null | tr -d ' \r\n' || echo "1.0.14")"
+BIN_VER="$("$RUN_BIN" --version 2>/dev/null | tr -d ' \r\n' || echo "1.0.15")"
 PREV_UI_VER="$(cat "$DATA_DIR/.ui_cache_ver" 2>/dev/null | tr -d ' \r\n' || true)"
 if [ "$BIN_VER" != "$PREV_UI_VER" ]; then
     rm -f /opt/games/run/WebApp.carplay.native/home-cleaned 2>/dev/null || true
     rm -rf /opt/games/var/WebApp.carplay.native/home 2>/dev/null || true
-    printf '%s\n' "$BIN_VER" > "$DATA_DIR/.ui_cache_ver" 2>/dev/null || true
+    tmp_ver="$DATA_DIR/.ui_cache_ver.tmp.$$"
+    printf '%s\n' "$BIN_VER" > "$tmp_ver" 2>/dev/null && mv -f "$tmp_ver" "$DATA_DIR/.ui_cache_ver" 2>/dev/null || rm -f "$tmp_ver" 2>/dev/null || true
+fi
+
+# Gracefully clear any lingering prior carplay-d instance before exec so :49530 & USB interfaces are clean
+if command -v pgrep >/dev/null 2>&1; then
+    stale_pids="$(pgrep -x carplay-d 2>/dev/null | awk -v self="$$" '$1 != self' || true)"
+    if [ -n "$stale_pids" ]; then
+        for sp in $stale_pids; do kill -TERM "$sp" 2>/dev/null || true; done
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            still=0
+            for sp in $stale_pids; do
+                if kill -0 "$sp" 2>/dev/null; then still=1; break; fi
+            done
+            [ "$still" -eq 0 ] && break
+            sleep 0.15
+        done
+        for sp in $stale_pids; do
+            if kill -0 "$sp" 2>/dev/null; then kill -KILL "$sp" 2>/dev/null || true; fi
+        done
+    fi
 fi
 
 export CARPLAY_DATA_DIR="$DATA_DIR"

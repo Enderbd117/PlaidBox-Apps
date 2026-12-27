@@ -1,15 +1,24 @@
-// PlaidBox Native CarPlay Real-Time AudioWorklet DSP Engine (v1.0.14)
+// PlaidBox Native CarPlay Real-Time AudioWorklet DSP Engine (v1.0.15)
 // Runs on Chromium's dedicated audio render thread (immune to 60fps canvas / UI main-thread jitter).
 // Features:
 //   - 3.2s stereo RingBuffer for media (absorbs AirPlay type=103 1000ms TCP burst lead with zero wrap/overlap)
 //   - 1.4s stereo RingBuffer for voice/alert/navigation/telephony
 //   - Stateful continuous fractional linear resampler across packet boundaries (zero 44.1k->48k boundary clicks)
+//   - NaN/Inf sample sanitization & sample-rate switch resampler reset
 //   - 6ms click-free micro-fade envelope on start, underrun, overflow trim, and FLUSH_STOP (pause/seek/track change)
 //   - Per-sample smooth ducking ramp + transparent soft-knee master peak limiter (-0.3 dBFS, never hard-clips)
 
 'use strict';
 
+function sanitizeSample(x) {
+  if (!Number.isFinite(x)) return 0;
+  if (x > 2.0) return 2.0;
+  if (x < -2.0) return -2.0;
+  return x;
+}
+
 function softLimit(x) {
+  if (!Number.isFinite(x)) return 0;
   const a = x < 0 ? -x : x;
   if (a <= 0.92) return x;
   const excess = (a - 0.92) / 0.075;
@@ -61,22 +70,32 @@ class AudioLane {
       this.readIdx = (this.readIdx + 1) % this.cap;
       this.avail--;
     }
-    this.ringL[this.writeIdx] = l;
-    this.ringR[this.writeIdx] = r;
+    this.ringL[this.writeIdx] = sanitizeSample(l);
+    this.ringR[this.writeIdx] = sanitizeSample(r);
     this.writeIdx = (this.writeIdx + 1) % this.cap;
     this.avail++;
   }
 
   push(srcRate, inL, inR) {
-    const n = inL ? inL.length : 0;
+    const n = (inL && typeof inL.length === 'number') ? inL.length : 0;
     if (n <= 0) return;
     const rArr = (inR && inR.length === n) ? inR : inL;
-    const sr = (srcRate && srcRate > 0) ? srcRate : this.outRate;
+    const sr = (Number.isFinite(srcRate) && srcRate >= 8000 && srcRate <= 192000) ? srcRate : this.outRate;
+
+    if (this.lastSr !== 0 && this.lastSr !== sr) {
+      // Sample-rate changed mid-stream: cleanly reset fractional resampler state
+      this.resampInit = false;
+      this.prevL = 0;
+      this.prevR = 0;
+      this.resampPos = 0;
+    }
 
     if (sr === this.outRate) {
       this.resampInit = false;
       this.lastSr = sr;
-      for (let i = 0; i < n; i++) {
+      this.resampPos = 0;
+      const start = n > this.cap ? (n - this.cap) : 0;
+      for (let i = start; i < n; i++) {
         this._writeSample(inL[i], rArr[i]);
       }
     } else {
@@ -84,24 +103,31 @@ class AudioLane {
       if (!this.resampInit || this.lastSr !== sr) {
         this.resampInit = true;
         this.lastSr = sr;
-        this.prevL = inL[0];
-        this.prevR = rArr[0];
+        this.prevL = sanitizeSample(inL[0]);
+        this.prevR = sanitizeSample(rArr[0]);
+        this.resampPos = 0;
+      }
+      if (!Number.isFinite(this.resampPos) || this.resampPos < -1) {
         this.resampPos = 0;
       }
       const limit = n - 1;
       while (this.resampPos < limit) {
         const idx = Math.floor(this.resampPos);
         const frac = this.resampPos - idx;
-        const s0L = idx < 0 ? this.prevL : inL[idx];
-        const s0R = idx < 0 ? this.prevR : rArr[idx];
-        const s1L = inL[idx + 1];
-        const s1R = rArr[idx + 1];
+        const s0L = idx < 0 ? this.prevL : sanitizeSample(inL[idx]);
+        const s0R = idx < 0 ? this.prevR : sanitizeSample(rArr[idx]);
+        const i1 = idx + 1;
+        const s1L = i1 < 0 ? this.prevL : sanitizeSample(inL[i1]);
+        const s1R = i1 < 0 ? this.prevR : sanitizeSample(rArr[i1]);
         this._writeSample(s0L + (s1L - s0L) * frac, s0R + (s1R - s0R) * frac);
         this.resampPos += step;
       }
-      this.prevL = inL[n - 1];
-      this.prevR = rArr[n - 1];
+      this.prevL = sanitizeSample(inL[n - 1]);
+      this.prevR = sanitizeSample(rArr[n - 1]);
       this.resampPos -= n;
+      if (!Number.isFinite(this.resampPos) || this.resampPos < -1) {
+        this.resampPos = -1;
+      }
     }
 
     // Only trim if lead genuinely grows past maxLeadFrames (e.g. background stall), using a smooth crossfade
@@ -120,6 +146,10 @@ class AudioLane {
           this.ringR[ni] = this.ringR[oi] * gOut + this.ringR[ni] * gIn;
         }
         this.readIdx = newHead;
+        this.avail -= drop;
+        this.trims++;
+      } else if (drop > 0) {
+        this.readIdx = (this.readIdx + drop) % this.cap;
         this.avail -= drop;
         this.trims++;
       }
@@ -166,6 +196,8 @@ class AudioLane {
     this.underrunRem = 0;
     this.resampInit = false;
     this.lastSr = 0;
+    this.prevL = 0;
+    this.prevR = 0;
     this.resampPos = 0;
   }
 
@@ -255,10 +287,13 @@ class CarPlayPcmProcessor extends AudioWorkletProcessor {
         if (k === 0 || k === 255 || k === undefined) this.media.flush();
         if (k === 1 || k === 255 || k === undefined) this.voice.flush();
       } else if (msg.type === 'duck') {
-        const target = Math.max(0.0, Math.min(1.0, Number(msg.targetGain)));
-        const rampMs = Math.max(10, Math.min(2000, Number(msg.rampMs) || 220));
+        const rawTarget = Number(msg.targetGain);
+        const clamped = Number.isFinite(rawTarget) ? Math.max(0.0, Math.min(1.0, rawTarget)) : 1.0;
+        const rawRamp = Number(msg.rampMs);
+        const rampMs = Number.isFinite(rawRamp) ? Math.max(10, Math.min(2000, rawRamp)) : 220;
         const steps = Math.max(1, Math.round(this.sr * (rampMs / 1000)));
-        this.duckTarget = Number.isFinite(target) ? target : 1.0;
+        if (!Number.isFinite(this.duckGain)) this.duckGain = 1.0;
+        this.duckTarget = clamped;
         this.duckStep = (this.duckTarget - this.duckGain) / steps;
         this.duckStepsRem = steps;
         // 30s safety watchdog: auto-unduck if iOS never sends unduckAudio

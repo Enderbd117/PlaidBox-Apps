@@ -347,13 +347,15 @@ impl MfiStore {
     }
 
     pub async fn start_qr_portal(self: &Arc<Self>) -> Result<QrPortalStatus, String> {
-        self.stop_qr_portal();
+        if let Some(h) = self.qr_portal.lock().take() {
+            h.abort.abort();
+        }
         let token = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
         let addr = SocketAddr::from(([0, 0, 0, 0], QR_PORTAL_PORT));
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("启动扫码上传端口 :{QR_PORTAL_PORT} 失败: {e}"))?;
-        set_qr_firewall(true);
+        let _ = tokio::task::spawn_blocking(|| set_qr_firewall(true)).await;
 
         let state = QrAppState {
             store: self.clone(),
@@ -375,7 +377,7 @@ impl MfiStore {
                     }
                 }
             }
-            set_qr_firewall(false);
+            let _ = tokio::task::spawn_blocking(|| set_qr_firewall(false)).await;
         });
 
         *self.qr_portal.lock() = Some(QrPortalHandle {
@@ -762,8 +764,10 @@ async fn qr_upload_handler(State(st): State<QrAppState>, Json(p): Json<UploadMfi
         Ok(b) => b,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": format!("cert base64 解码失败: {e}")}))),
     };
-    match st.store.import_bytes(&kb, &cb) {
-        Ok(mfi) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "mfi": mfi}))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e}))),
+    let store = st.store.clone();
+    match tokio::task::spawn_blocking(move || store.import_bytes(&kb, &cb)).await {
+        Ok(Ok(mfi)) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "mfi": mfi}))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e}))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
     }
 }

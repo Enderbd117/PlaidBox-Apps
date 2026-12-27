@@ -26,20 +26,27 @@ case "$ACT" in
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
             kill -TERM -- "-$pid" 2>/dev/null || true
             kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.2
-            kill -KILL -- "-$pid" 2>/dev/null || true
-            kill -KILL "$pid" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.15
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL -- "-$pid" 2>/dev/null || true
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
         fi
     fi
-    killall carplay-d 2>/dev/null || true
+    killall -TERM carplay-d 2>/dev/null || true
+    sleep 0.2
+    killall -KILL carplay-d 2>/dev/null || true
     rm -f /run/appstore/statusbar/carplay.native.json "$SVC_DIR/heartbeat.json"
     echo '{"ok":true,"action":"stopped"}'
     ;;
   restart)
-    curl -fsS -X POST -H 'Content-Type: application/json' -d '{"action":"restart"}' http://127.0.0.1:49530/api/control 2>/dev/null || true
+    curl -fsS --max-time 4 -X POST -H 'Content-Type: application/json' -d '{"action":"restart"}' http://127.0.0.1:49530/api/control 2>/dev/null || true
     ;;
   diagnostic-ping)
-    echo "[helper] carplay.native v1.0.14 uid=$(id -u) host=$(hostname) time=$(date -Iseconds)"
+    echo "[helper] carplay.native v1.0.15 uid=$(id -u) host=$(hostname) time=$(date -Iseconds)"
     ;;
   *)
     echo '{"ok":false,"error":"unknown action"}'

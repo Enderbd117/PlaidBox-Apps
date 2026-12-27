@@ -47,6 +47,7 @@ use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use parking_lot::Mutex;
 
 use crate::media_ws::{WS_TAG_VIDEO_FRAME, WebCodecsMediaSink, inspect_annex_b};
+use crate::{PhaseArbiter, ResilientPairRecords, VERSION, count_lockdown_pair_records, format_apple_usb_diagnosis};
 
 const AVCC: &[u8] = include_bytes!("../../testdata/h264/avcC.bin");
 const FRAMES: [&[u8]; 3] = [
@@ -535,17 +536,367 @@ fn run_single_loopback(use_ncm: bool) -> Result<usize, String> {
     Ok(st.frames_total as usize)
 }
 
-/// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`), and
-/// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict.
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn selftest_pair_records() -> Result<(), String> {
+    use cars_usb::{LockdownPairRecord, PairRecordSource};
+    use std::sync::atomic::AtomicU64;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let unique = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "carplay-d-selftest-pr-{}-{unique}",
+        std::process::id()
+    ));
+    let _guard = TempDirGuard(root.clone());
+    let ldir = root.join("lockdown");
+    std::fs::create_dir_all(&ldir).map_err(|e| format!("create tmp lockdown dir: {e}"))?;
+
+    // 1. Corrupt primary <udid>.pairrecord must self-heal (quarantine/remove + return Ok(None))
+    let corrupt_primary = ldir.join("UDID-CORRUPT-01.pairrecord");
+    std::fs::write(&corrupt_primary, b"lockdown_host_id=deadbeef\ntruncated_no_equals")
+        .map_err(|e| format!("write corrupt primary: {e}"))?;
+    let pr1 = ResilientPairRecords::new(&ldir, Some("UDID-CORRUPT-01"), None)
+        .map_err(|e| format!("new pr1: {e}"))?;
+    match pr1.load() {
+        Ok(None) => {}
+        other => return Err(format!("corrupt primary load expected Ok(None), got {other:?}")),
+    }
+    if corrupt_primary.exists() || count_lockdown_pair_records(&root) != 0 {
+        return Err("corrupt primary .pairrecord was not quarantined/removed".to_owned());
+    }
+
+    // 2. Corrupt legacy iphone.pairrecord when loading with UDID must self-heal
+    let corrupt_legacy = ldir.join("iphone.pairrecord");
+    std::fs::write(&corrupt_legacy, b"\xff\xfe\xfdnot-utf8")
+        .map_err(|e| format!("write corrupt legacy: {e}"))?;
+    let pr2 = ResilientPairRecords::new(&ldir, Some("UDID-CORRUPT-02"), None)
+        .map_err(|e| format!("new pr2: {e}"))?;
+    match pr2.load() {
+        Ok(None) => {}
+        other => return Err(format!("corrupt legacy load expected Ok(None), got {other:?}")),
+    }
+    if corrupt_legacy.exists() || count_lockdown_pair_records(&root) != 0 {
+        return Err("corrupt legacy iphone.pairrecord was not quarantined/removed".to_owned());
+    }
+
+    // 3. Corrupt single fallback candidate when udid=None must self-heal
+    let corrupt_single = ldir.join("UDID-SINGLE-BAD.pairrecord");
+    std::fs::write(&corrupt_single, b"lockdown_host_id=nothex!!!")
+        .map_err(|e| format!("write corrupt single: {e}"))?;
+    let pr3 = ResilientPairRecords::new(&ldir, None, None).map_err(|e| format!("new pr3: {e}"))?;
+    match pr3.load() {
+        Ok(None) => {}
+        other => return Err(format!("corrupt single fallback expected Ok(None), got {other:?}")),
+    }
+    if corrupt_single.exists() || count_lockdown_pair_records(&root) != 0 {
+        return Err("corrupt single fallback .pairrecord was not quarantined/removed".to_owned());
+    }
+
+    // 4. Valid legacy iphone.pairrecord migrates atomically to <udid>.pairrecord and removes legacy file
+    let valid_rec = LockdownPairRecord::restore(
+        "HOST-TEST-1015",
+        "BUID-TEST-1015",
+        "aa:bb:cc:dd:ee:ff",
+        b"synthetic-pub-key",
+        b"synthetic-dev-cert",
+        b"synthetic-host-key",
+        b"synthetic-host-cert",
+        b"synthetic-root-key",
+        b"synthetic-root-cert",
+    )
+    .map_err(|e| format!("restore synthetic pairrecord: {e}"))?;
+    pr3.save(&valid_rec).map_err(|e| format!("save legacy pairrecord: {e}"))?;
+    if !ldir.join("iphone.pairrecord").is_file() {
+        return Err("expected iphone.pairrecord after legacy save".to_owned());
+    }
+    let pr_mig = ResilientPairRecords::new(&ldir, Some("UDID-MIG-01"), None)
+        .map_err(|e| format!("new pr_mig: {e}"))?;
+    let loaded = pr_mig
+        .load()
+        .map_err(|e| format!("migrate load: {e}"))?
+        .ok_or_else(|| "expected migrated pairrecord, got None".to_owned())?;
+    if loaded.to_stored() != valid_rec.to_stored() {
+        return Err("migrated pairrecord bytes mismatch".to_owned());
+    }
+    if !ldir.join("UDID-MIG-01.pairrecord").is_file() {
+        return Err("expected UDID-MIG-01.pairrecord after migration".to_owned());
+    }
+    if ldir.join("iphone.pairrecord").exists() {
+        return Err("legacy iphone.pairrecord was not removed after atomic migration".to_owned());
+    }
+
+    // 5. Multi-phone isolation: with 2 distinct <udid>.pairrecord files, udid=None must return Ok(None)
+    let pr_second = ResilientPairRecords::new(&ldir, Some("UDID-MIG-02"), None)
+        .map_err(|e| format!("new pr_second: {e}"))?;
+    pr_second
+        .save(&valid_rec)
+        .map_err(|e| format!("save second pairrecord: {e}"))?;
+    if count_lockdown_pair_records(&root) != 2 {
+        return Err(format!(
+            "expected 2 lockdown pairrecords, got {}",
+            count_lockdown_pair_records(&root)
+        ));
+    }
+    match pr3.load() {
+        Ok(None) => {}
+        other => return Err(format!("multi-phone udid=None expected Ok(None), got {other:?}")),
+    }
+    Ok(())
+}
+
+fn selftest_phase_arbiter() -> Result<(), String> {
+    let mut arb = PhaseArbiter::new("BOOTING", "boot");
+
+    // 1. Wired Trust / Locked / iAP2 Auth must NOT be clobbered by Wireless status ticks
+    arb.on_wired_status("LOCKDOWN_TRUST", "请点击信任", true);
+    arb.on_wireless_status("BT_CALLING", "蓝牙呼叫中", true);
+    arb.on_wireless_status("WAIT_WIRELESS", "无线等待中", true);
+    arb.on_wireless_status("WAITING", "无线重试", true);
+    if arb.snapshot().0 != "LOCKDOWN_TRUST" {
+        return Err(format!("wireless clobbered LOCKDOWN_TRUST -> {}", arb.snapshot().0));
+    }
+    if !arb.should_suppress_wireless_watcher(true) {
+        return Err("watcher should be suppressed during LOCKDOWN_TRUST".to_owned());
+    }
+
+    arb.on_wired_status("IPHONE_LOCKED", "手机已锁屏", true);
+    arb.on_wireless_status("BT_CALLING", "蓝牙呼叫中", true);
+    if arb.snapshot().0 != "IPHONE_LOCKED" {
+        return Err(format!("wireless clobbered IPHONE_LOCKED -> {}", arb.snapshot().0));
+    }
+
+    arb.on_wired_status("IAP2_MFI_AUTH", "正在握手", true);
+    arb.on_wireless_status("WAITING", "无线等待", true);
+    if arb.snapshot().0 != "IAP2_MFI_AUTH" {
+        return Err(format!("wireless clobbered IAP2_MFI_AUTH -> {}", arb.snapshot().0));
+    }
+
+    // 2. Brief 0x52 re-enumeration gap (apple_usb_present=false right after IAP2_MFI_AUTH) stays protected
+    arb.on_wireless_status("BT_CALLING", "蓝牙呼叫中", false);
+    if arb.snapshot().0 != "IAP2_MFI_AUTH" {
+        return Err(format!(
+            "wireless clobbered IAP2_MFI_AUTH during brief re-enum -> {}",
+            arb.snapshot().0
+        ));
+    }
+
+    // 3. Wired STREAMING suppresses wireless watcher & ignores wireless disconnect/status
+    arb.set_transport_streaming("wired_usb", "有线投屏中");
+    if !arb.should_suppress_wireless_watcher(true) {
+        return Err("watcher must be suppressed while wired_usb is streaming".to_owned());
+    }
+    if arb.clear_transport("wireless", "WAIT_WIRELESS", "无线断开") {
+        return Err("wireless clear_transport must NOT clear active wired_usb".to_owned());
+    }
+    arb.on_wireless_status("WAIT_WIRELESS", "无线待机", true);
+    if arb.snapshot().0 != "STREAMING" || arb.connected_transport() != "wired_usb" {
+        return Err(format!("wired STREAMING corrupted: {:?}", arb.snapshot()));
+    }
+
+    // 4. Wired disconnect cleanly restores phase & lets wireless resume immediately
+    if !arb.clear_transport("wired_usb", "WAIT_CABLE", "等待插线") {
+        return Err("wired_usb clear_transport should succeed".to_owned());
+    }
+    if arb.connected_transport() != "none" || arb.should_suppress_wireless_watcher(false) {
+        return Err("wireless watcher remained suppressed after wired disconnect".to_owned());
+    }
+    arb.on_wireless_status("BT_CALLING", "蓝牙呼叫中", false);
+    if arb.snapshot().0 != "BT_CALLING" {
+        return Err(format!("wireless could not resume after wired disconnect: {:?}", arb.snapshot()));
+    }
+    arb.on_wireless_status("WIFI_JOINING", "Wi-Fi 接入中", false);
+    arb.on_wired_status("WAIT_CABLE", "等待插线", false);
+    if arb.snapshot().0 != "WIFI_JOINING" {
+        return Err(format!("idle wired clobbered active WIFI_JOINING: {:?}", arb.snapshot()));
+    }
+
+    // 5. Unplugging USB mid-Trust must NOT lock out wireless
+    arb.on_wired_status("LOCKDOWN_TRUST", "请点击信任", true);
+    arb.on_wired_status("WAITING", "有线断开", false);
+    arb.on_wireless_status("BT_CALLING", "蓝牙呼叫中", false);
+    if arb.snapshot().0 != "BT_CALLING" {
+        return Err(format!(
+            "wired unplug mid-Trust locked out wireless: {:?}",
+            arb.snapshot()
+        ));
+    }
+
+    // 6. Grace-window refresh during >8s Trust/passcode entry + 2s re-enum survival + >8s silent unplug expiry
+    {
+        let mut g = PhaseArbiter::new("WAIT_CABLE", "等待插线");
+        let t0 = Instant::now();
+        g.on_wired_status_at("LOCKDOWN_TRUST", "请点击信任", true, t0);
+        // 12s later (user took 12s unlocking & typing 6-digit passcode while USB stayed plugged in):
+        let t12 = t0 + Duration::from_secs(12);
+        g.expire_stale_wired_bringup_at(true, t12);
+        // At t=14s, 0x52 drops D+/D- for 2s re-enumeration (apple_usb_present=false): must STAY protected!
+        let t14 = t0 + Duration::from_secs(14);
+        g.expire_stale_wired_bringup_at(false, t14);
+        g.on_wireless_status_at("BT_CALLING", "蓝牙呼叫中", false, t14);
+        if !g.wired_active_bringup_at(false, t14) || g.snapshot().0 != "LOCKDOWN_TRUST" {
+            return Err(format!(
+                "WIRED_REENUM_GRACE expired prematurely during 0x52 re-enum after 12s Trust: {:?}",
+                g.snapshot()
+            ));
+        }
+        // At t=21s (9s of actual USB absence since t12): silent unplug must expire and yield to wireless!
+        let t21 = t0 + Duration::from_secs(21);
+        g.expire_stale_wired_bringup_at(false, t21);
+        if g.wired_active_bringup_at(false, t21) || g.snapshot().0 == "LOCKDOWN_TRUST" {
+            return Err(format!(
+                "stale LOCKDOWN_TRUST did not expire after 9s USB absence: {:?}",
+                g.snapshot()
+            ));
+        }
+    }
+
+    // 7. Cross-transport handoff must NEVER resurrect phantom STREAMING or leave wireless suppressed
+    {
+        let mut h = PhaseArbiter::new("WAIT_CABLE", "等待插线");
+        // 7a: Wireless streaming -> Wired takes over -> Wireless ends -> Wired ends
+        h.set_transport_streaming("wireless", "无线投屏中");
+        h.set_transport_streaming("wired_usb", "有线投屏中");
+        if h.clear_transport("wireless", "WAIT_WIRELESS", "无线断开") {
+            return Err("displaced wireless clear_transport must return false".to_owned());
+        }
+        if !h.clear_transport("wired_usb", "WAIT_CABLE", "等待插线") {
+            return Err("active wired_usb clear_transport must return true".to_owned());
+        }
+        if h.snapshot().0 == "STREAMING" || h.connected_transport() != "none" {
+            return Err(format!(
+                "wireless->wired->disconnect resurrected phantom STREAMING: {:?}",
+                h.snapshot()
+            ));
+        }
+
+        // 7b: Wired streaming -> Wireless takes over -> Wired ends -> Wireless ends (even with USB still plugged in)
+        h.set_transport_streaming("wired_usb", "有线投屏中");
+        h.set_transport_streaming("wireless", "无线投屏中");
+        if h.clear_transport("wired_usb", "WAIT_CABLE", "等待插线") {
+            return Err("displaced wired_usb clear_transport must return false".to_owned());
+        }
+        if !h.clear_transport("wireless", "WAIT_WIRELESS", "无线断开") {
+            return Err("active wireless clear_transport must return true".to_owned());
+        }
+        if h.snapshot().0 == "STREAMING"
+            || h.connected_transport() != "none"
+            || h.should_suppress_wireless_watcher(true)
+        {
+            return Err(format!(
+                "wired->wireless->disconnect resurrected STREAMING or kept watcher suppressed: {:?}",
+                h.snapshot()
+            ));
+        }
+    }
+
+    // 8. Non-contradictory USB diagnosis even when lockdown_paired=true (e.g. another phone paired)
+    let diag_trust = format_apple_usb_diagnosis("05ac:12a8", "iPhone", "480M", "LOCKDOWN_TRUST", "trust", true, true);
+    if !diag_trust.contains("信任此电脑") || diag_trust.contains("配对就绪") {
+        return Err(format!("contradictory LOCKDOWN_TRUST diagnosis: {diag_trust}"));
+    }
+    let diag_lock = format_apple_usb_diagnosis("05ac:12a8", "iPhone", "480M", "IPHONE_LOCKED", "locked", true, true);
+    if !diag_lock.contains("解锁") {
+        return Err(format!("missing unlock guidance in IPHONE_LOCKED diagnosis: {diag_lock}"));
+    }
+    let diag_auth = format_apple_usb_diagnosis("05ac:12a8", "iPhone", "480M", "IAP2_MFI_AUTH", "auth", true, true);
+    if !diag_auth.contains("iAP2") || !diag_auth.contains("请勿拔线") {
+        return Err(format!("missing auth guidance in IAP2_MFI_AUTH diagnosis: {diag_auth}"));
+    }
+    Ok(())
+}
+
+fn selftest_media_sink_reset() -> Result<(), String> {
+    let sink = WebCodecsMediaSink::new();
+    let gen0 = sink.decoder_generation();
+    sink.on_video_config(110, AVCC);
+    let gen1 = sink.decoder_generation();
+    if gen1 <= gen0 || !sink.has_param_sets() {
+        return Err("on_video_config did not advance generation or store SPS/PPS".to_owned());
+    }
+    sink.on_video_frame(110, FRAMES[0].to_vec(), 1_000_000, 1_000_000);
+    if !sink.is_stream_active() || sink.cached_idr_packet().is_none() {
+        return Err("IDR frame did not activate stream or cache IDR".to_owned());
+    }
+
+    let mut vrx = sink.subscribe();
+    sink.clear_stream();
+    let gen2 = sink.decoder_generation();
+    if sink.is_stream_active() || sink.cached_idr_packet().is_some() || sink.has_param_sets() || gen2 <= gen1 {
+        return Err(format!(
+            "clear_stream did not wipe stale video state (active={} idr={} params={} gen={gen1}->{gen2})",
+            sink.is_stream_active(),
+            sink.cached_idr_packet().is_some(),
+            sink.has_param_sets()
+        ));
+    }
+    // Drain codec-reset packet emitted by clear_stream()
+    let _ = vrx.try_recv();
+
+    // Orphan non-IDR delta frame (frame1) after clear_stream must be dropped until an IDR arrives
+    sink.on_video_frame(110, FRAMES[1].to_vec(), 2_000_000, 2_000_000);
+    if sink.is_stream_active() || vrx.try_recv().is_ok() {
+        return Err("orphan non-IDR frame leaked after clear_stream()".to_owned());
+    }
+
+    // Fresh IDR frame activates stream and broadcasts cleanly
+    sink.on_video_config(110, AVCC);
+    let _ = vrx.try_recv();
+    sink.on_video_frame(110, FRAMES[0].to_vec(), 3_000_000, 3_000_000);
+    if !sink.is_stream_active() || vrx.try_recv().is_err() {
+        return Err("fresh IDR after clear_stream was not delivered".to_owned());
+    }
+    Ok(())
+}
+
+/// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`),
+/// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict, corrupt pairrecord
+/// self-heal, wired-priority phase arbitration, media sink reset, and `1.0.15` version invariants.
 pub fn run_cli_selftest() -> Result<String, String> {
+    if VERSION != "1.0.15" {
+        return Err(format!("expected carplay-d VERSION 1.0.15, got {VERSION}"));
+    }
+    selftest_pair_records().map_err(|e| format!("pairrecord selftest failed: {e}"))?;
+    selftest_phase_arbiter().map_err(|e| format!("phase arbiter selftest failed: {e}"))?;
+    selftest_media_sink_reset().map_err(|e| format!("media sink reset selftest failed: {e}"))?;
     let wired_frames = run_single_loopback(true).map_err(|e| format!("wired loopback failed: {e}"))?;
     let wireless_frames = run_single_loopback(false).map_err(|e| format!("wireless loopback failed: {e}"))?;
     crate::media_ws::selftest_audio_pipeline().map_err(|e| format!("audio pipeline selftest failed: {e}"))?;
     crate::mdns_tesla::run_mdns_conflict_selftest().map_err(|e| format!("raw mdns conflict selftest failed: {e}"))?;
     crate::car_ap::selftest_dhcp_packet().map_err(|e| format!("routerless dhcp selftest failed: {e}"))?;
     Ok(format!(
-        "CARPLAY_SELFTEST_OK wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) audio=aac+lpcm mdns5353=pass dhcp=routerless mfi=ecdsa-p256 hid=2finger"
+        "CARPLAY_SELFTEST_OK ver={VERSION} wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) pairrecord=selfheal arbiter=wired-prio media=gen-reset audio=aac+lpcm mdns5353=pass dhcp=routerless mfi=ecdsa-p256 hid=2finger"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_is_1_0_15() {
+        assert_eq!(VERSION, "1.0.15");
+    }
+
+    #[test]
+    fn pair_records_corrupt_self_heal_and_migration() {
+        assert_eq!(selftest_pair_records(), Ok(()));
+    }
+
+    #[test]
+    fn wired_priority_phase_arbitration() {
+        assert_eq!(selftest_phase_arbiter(), Ok(()));
+    }
+
+    #[test]
+    fn media_sink_clears_stale_param_sets_and_orphan_deltas() {
+        assert_eq!(selftest_media_sink_reset(), Ok(()));
+    }
 }
 
 /// Live UI `[自检模式]` runner: runs a real AirPlay ChaCha20 FakePhone session streaming real H.264

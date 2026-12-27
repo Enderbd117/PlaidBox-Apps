@@ -45,6 +45,7 @@ pub struct VideoStatsSnapshot {
     pub has_cached_idr: bool,
     pub audio_packets_total: u64,
     pub audio_desc: String,
+    pub decoder_generation: u64,
 }
 
 struct AacStreamDecoder {
@@ -123,6 +124,8 @@ pub struct WebCodecsMediaSink {
     aac_decoders: Mutex<HashMap<AudioStreamId, AacStreamDecoder>>,
     duck_state: Mutex<(bool, u16, u16)>,
     stream_active: AtomicBool,
+    has_idr_in_generation: AtomicBool,
+    decoder_generation: AtomicU64,
     frames_total: AtomicU64,
     keyframes_total: AtomicU64,
     last_frame_bytes: AtomicU64,
@@ -147,6 +150,8 @@ impl WebCodecsMediaSink {
             aac_decoders: Mutex::new(HashMap::new()),
             duck_state: Mutex::new((false, 32768, 120)),
             stream_active: AtomicBool::new(false),
+            has_idr_in_generation: AtomicBool::new(false),
+            decoder_generation: AtomicU64::new(1),
             frames_total: AtomicU64::new(0),
             keyframes_total: AtomicU64::new(0),
             last_frame_bytes: AtomicU64::new(0),
@@ -155,6 +160,18 @@ impl WebCodecsMediaSink {
             video_tx,
             audio_tx,
         })
+    }
+
+    pub fn is_stream_active(&self) -> bool {
+        self.stream_active.load(Ordering::Acquire)
+    }
+
+    pub fn decoder_generation(&self) -> u64 {
+        self.decoder_generation.load(Ordering::Acquire)
+    }
+
+    pub fn has_param_sets(&self) -> bool {
+        !self.codec_state.read().annex_b_param_sets.is_empty()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Bytes> {
@@ -188,15 +205,22 @@ impl WebCodecsMediaSink {
     /// Push a raw frame packet directly (used by LAN upstream relay bridge).
     pub fn push_relay_packet(&self, packet: Bytes) {
         let tag = packet.first().copied().unwrap_or(0);
-        if tag == WS_TAG_VIDEO_FRAME {
+        if tag == WS_TAG_CODEC_CONFIG {
+            *self.cached_idr.lock() = None;
+            self.has_idr_in_generation.store(false, Ordering::Release);
+            self.decoder_generation.fetch_add(1, Ordering::AcqRel);
+        } else if tag == WS_TAG_VIDEO_FRAME {
+            let is_idr = packet.get(1).copied().unwrap_or(0) & 0x01 != 0;
+            if is_idr {
+                self.has_idr_in_generation.store(true, Ordering::Release);
+                self.keyframes_total.fetch_add(1, Ordering::Relaxed);
+                *self.cached_idr.lock() = Some(packet.clone());
+            } else if !self.has_idr_in_generation.load(Ordering::Acquire) {
+                return;
+            }
             self.stream_active.store(true, Ordering::Release);
             self.frames_total.fetch_add(1, Ordering::Relaxed);
             self.last_frame_bytes.store(packet.len() as u64, Ordering::Relaxed);
-            let is_idr = packet.get(1).copied().unwrap_or(0) & 0x01 != 0;
-            if is_idr {
-                self.keyframes_total.fetch_add(1, Ordering::Relaxed);
-                *self.cached_idr.lock() = Some(packet.clone());
-            }
         }
         if tag == WS_TAG_AUDIO_FRAME || tag == WS_TAG_AUDIO_CTRL {
             let _ = self.audio_tx.send(packet);
@@ -207,10 +231,18 @@ impl WebCodecsMediaSink {
 
     pub fn clear_stream(&self) {
         self.stream_active.store(false, Ordering::Release);
+        self.has_idr_in_generation.store(false, Ordering::Release);
+        self.decoder_generation.fetch_add(1, Ordering::AcqRel);
         *self.cached_idr.lock() = None;
+        let codec_pkt = {
+            let mut cs = self.codec_state.write();
+            cs.annex_b_param_sets.clear();
+            build_codec_packet(cs.codec, &cs.codec_string)
+        };
         self.aac_decoders.lock().clear();
         *self.audio_desc.write() = String::new();
         *self.duck_state.lock() = (false, 32768, 80);
+        let _ = self.video_tx.send(codec_pkt);
         let _ = self.audio_tx.send(build_audio_flush_packet(255));
         let _ = self.audio_tx.send(build_audio_duck_packet(false, 32768, 80));
     }
@@ -226,6 +258,7 @@ impl WebCodecsMediaSink {
             has_cached_idr: self.cached_idr.lock().is_some(),
             audio_packets_total: self.audio_packets_total.load(Ordering::Relaxed),
             audio_desc: self.audio_desc.read().clone(),
+            decoder_generation: self.decoder_generation.load(Ordering::Acquire),
         }
     }
 }
@@ -235,12 +268,16 @@ impl MediaSink for WebCodecsMediaSink {
         if stream_type != 110 {
             return;
         }
+        self.has_idr_in_generation.store(false, Ordering::Release);
+        self.decoder_generation.fetch_add(1, Ordering::AcqRel);
+        *self.cached_idr.lock() = None;
         let mut cs = self.codec_state.write();
         cs.codec = codec;
         cs.codec_string = match codec {
             VideoCodec::H264 => "avc1.64002a".to_owned(),
             VideoCodec::H265 => "hvc1.1.6.L120.B0".to_owned(),
         };
+        cs.annex_b_param_sets.clear();
         let pkt = build_codec_packet(cs.codec, &cs.codec_string);
         drop(cs);
         let _ = self.video_tx.send(pkt);
@@ -251,6 +288,8 @@ impl MediaSink for WebCodecsMediaSink {
             return;
         }
         let mut cs = self.codec_state.write();
+        let prev_str = cs.codec_string.clone();
+        let prev_params = cs.annex_b_param_sets.clone();
         match cs.codec {
             VideoCodec::H264 => {
                 if let Some((codec_str, param_sets)) = parse_avcc_to_annex_b(codec_data) {
@@ -269,8 +308,14 @@ impl MediaSink for WebCodecsMediaSink {
                 }
             }
         }
+        let changed = cs.codec_string != prev_str || cs.annex_b_param_sets != prev_params;
         let pkt = build_codec_packet(cs.codec, &cs.codec_string);
         drop(cs);
+        if changed {
+            self.has_idr_in_generation.store(false, Ordering::Release);
+            self.decoder_generation.fetch_add(1, Ordering::AcqRel);
+            *self.cached_idr.lock() = None;
+        }
         let _ = self.video_tx.send(pkt);
     }
 
@@ -284,6 +329,10 @@ impl MediaSink for WebCodecsMediaSink {
         };
         let is_hevc = codec == VideoCodec::H265;
         let (is_idr, has_sps) = inspect_annex_b(&annex_b, is_hevc);
+
+        if !is_idr && !self.has_idr_in_generation.load(Ordering::Acquire) {
+            return;
+        }
 
         let pts_us = sender_nanos / 1_000;
         let flags: u8 = (if is_idr { 0x01 } else { 0 }) | (if is_hevc { 0x02 } else { 0 });
@@ -303,13 +352,14 @@ impl MediaSink for WebCodecsMediaSink {
         buf.extend_from_slice(&annex_b);
         let packet = buf.freeze();
 
-        self.stream_active.store(true, Ordering::Release);
-        self.frames_total.fetch_add(1, Ordering::Relaxed);
-        self.last_frame_bytes.store(packet.len() as u64, Ordering::Relaxed);
         if is_idr {
+            self.has_idr_in_generation.store(true, Ordering::Release);
             self.keyframes_total.fetch_add(1, Ordering::Relaxed);
             *self.cached_idr.lock() = Some(packet.clone());
         }
+        self.stream_active.store(true, Ordering::Release);
+        self.frames_total.fetch_add(1, Ordering::Relaxed);
+        self.last_frame_bytes.store(packet.len() as u64, Ordering::Relaxed);
         let _ = self.video_tx.send(packet);
     }
 
@@ -326,6 +376,7 @@ impl MediaSink for WebCodecsMediaSink {
         }
         self.stream_active.store(active, Ordering::Release);
         if !active {
+            self.has_idr_in_generation.store(false, Ordering::Release);
             *self.cached_idr.lock() = None;
         }
     }

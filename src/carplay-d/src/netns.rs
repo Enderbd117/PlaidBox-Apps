@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -74,19 +74,29 @@ fn bind_loopback_raw(port: u16) -> io::Result<RawFd> {
     Ok(fd)
 }
 
+#[repr(C)]
+union CmsgStackBuf {
+    bytes: [u8; 64],
+    _align: libc::cmsghdr,
+}
+
 fn send_fd(sock: RawFd, fd_to_send: RawFd) -> bool {
+    // Async-signal-safe: stack-only control buffer (zero heap allocation after fork()).
     let mut byte = [1u8; 1];
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: 1,
     };
     let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    if cmsg_space > std::mem::size_of::<CmsgStackBuf>() {
+        return false;
+    }
+    let mut cmsg_buf = CmsgStackBuf { bytes: [0u8; 64] };
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr().cast() };
     msg.msg_controllen = cmsg_space as _;
 
     unsafe {
@@ -107,21 +117,44 @@ fn send_fd(sock: RawFd, fd_to_send: RawFd) -> bool {
 }
 
 fn recv_fd(sock: RawFd) -> io::Result<OwnedFd> {
+    let tv = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
+    unsafe {
+        let _ = libc::setsockopt(
+            sock,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: 1,
     };
     let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    if cmsg_space > std::mem::size_of::<CmsgStackBuf>() {
+        return Err(io::Error::other("CMSG_SPACE exceeds stack buffer"));
+    }
+    let mut cmsg_buf = CmsgStackBuf { bytes: [0u8; 64] };
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr().cast() };
     msg.msg_controllen = cmsg_space as _;
 
-    let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    let n = loop {
+        let r = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break r;
+    };
     if n <= 0 {
         return Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
@@ -199,20 +232,41 @@ pub fn bind_tcp_in_netns(ns_path: &str, port: u16) -> io::Result<StdTcpListener>
     unsafe { libc::close(fds[1]) };
     let res = recv_fd(fds[0]);
     unsafe { libc::close(fds[0]) };
+    if res.is_err() {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
     let mut status: libc::c_int = 0;
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    loop {
+        let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if w < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
 
     let owned = res?;
-    let raw = owned.as_raw_fd();
-    std::mem::forget(owned);
-    Ok(unsafe { StdTcpListener::from_raw_fd(raw) })
+    Ok(unsafe { StdTcpListener::from_raw_fd(owned.into_raw_fd()) })
 }
 
-/// Bind host loopback `127.0.0.1:<port>` directly.
+/// Bind host loopback `127.0.0.1:<port>` directly, retrying briefly on transient `AddrInUse`
+/// during rapid hot-upgrade / service restarts while the previous process finishes teardown.
 pub fn bind_host_loopback(port: u16) -> io::Result<TcpListener> {
-    let std_listener = StdTcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))?;
-    std_listener.set_nonblocking(true)?;
-    TcpListener::from_std(std_listener)
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let mut last_err = None;
+    for attempt in 0..12 {
+        match StdTcpListener::bind(addr) {
+            Ok(std_listener) => {
+                std_listener.set_nonblocking(true)?;
+                return TcpListener::from_std(std_listener);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 11 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "host loopback bind failed")))
 }
 
 /// Live netns attachment summary for `/api/status`.
@@ -255,75 +309,88 @@ pub fn spawn_multi_netns_acceptor(
     tokio::spawn(async move {
         let mut active: HashMap<String, (u64, u64, tokio::task::JoinHandle<()>)> = HashMap::new();
         loop {
-            let mut candidates: HashSet<String> = WATCHED_NETNS.iter().map(|s| s.to_string()).collect();
-            if let Ok(entries) = std::fs::read_dir("/var/run/netns") {
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if name.starts_with("chromium") {
-                            candidates.insert(format!("/var/run/netns/{name}"));
+            if tx.is_closed() {
+                for (_, (_, _, old)) in active.drain() {
+                    old.abort();
+                    let _ = old.await;
+                }
+                break;
+            }
+
+            let scanned = tokio::task::spawn_blocking(|| {
+                let mut candidates: HashSet<String> = WATCHED_NETNS.iter().map(|s| s.to_string()).collect();
+                if let Ok(entries) = std::fs::read_dir("/var/run/netns") {
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            if name.starts_with("chromium") {
+                                candidates.insert(format!("/var/run/netns/{name}"));
+                            }
                         }
                     }
                 }
-            }
+                let mut meta_map: HashMap<String, (u64, u64)> = HashMap::new();
+                for ns_path in candidates {
+                    if let Ok(meta) = std::fs::metadata(Path::new(&ns_path)) {
+                        meta_map.insert(ns_path, (meta.dev(), meta.ino()));
+                    }
+                }
+                meta_map
+            })
+            .await
+            .unwrap_or_default();
 
             let stale_keys: Vec<String> = active
                 .keys()
-                .filter(|k| !candidates.contains(*k) || !Path::new(k).exists())
+                .filter(|k| !scanned.contains_key(*k))
                 .cloned()
                 .collect();
             for sk in stale_keys {
                 if let Some((_, _, old)) = active.remove(&sk) {
                     old.abort();
+                    let _ = old.await;
                 }
             }
 
-            for ns_path in candidates {
-                let key = ns_path.clone();
-                match std::fs::metadata(Path::new(&ns_path)) {
-                    Ok(meta) => {
-                        let sig = (meta.dev(), meta.ino());
-                        let needs_bind = match active.get(&key) {
-                            Some((d, i, handle)) => *d != sig.0 || *i != sig.1 || handle.is_finished(),
-                            None => true,
-                        };
-                        if needs_bind {
-                            if let Some((_, _, old)) = active.remove(&key) {
-                                old.abort();
-                            }
-                            let path_owned = key.clone();
-                            let bind_res = tokio::task::spawn_blocking(move || bind_tcp_in_netns(&path_owned, port))
-                                .await
-                                .ok()
-                                .and_then(|r| r.ok());
-                            if let Some(std_l) = bind_res {
-                                if let Ok(tokio_l) = TcpListener::from_std(std_l) {
-                                    tracing::info!("[netns] attached 127.0.0.1:{port} inside {ns_path} (ino={})", sig.1);
-                                    let tx_ns = tx.clone();
-                                    let ns_label = key.clone();
-                                    let handle = tokio::spawn(async move {
-                                        loop {
-                                            match tokio_l.accept().await {
-                                                Ok((stream, peer)) => {
-                                                    let _ = stream.set_nodelay(true);
-                                                    if tx_ns.send((stream, peer)).await.is_err() {
-                                                        break;
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    tracing::debug!("[netns] accept error in {ns_label}: {e}");
-                                                    break;
-                                                }
+            for (ns_path, sig) in scanned {
+                let needs_bind = match active.get(&ns_path) {
+                    Some((d, i, handle)) => *d != sig.0 || *i != sig.1 || handle.is_finished(),
+                    None => true,
+                };
+                if needs_bind {
+                    if let Some((_, _, old)) = active.remove(&ns_path) {
+                        old.abort();
+                        let _ = old.await;
+                    }
+                    let path_owned = ns_path.clone();
+                    let bind_res = tokio::task::spawn_blocking(move || bind_tcp_in_netns(&path_owned, port))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok());
+                    if let Some(std_l) = bind_res {
+                        if let Ok(tokio_l) = TcpListener::from_std(std_l) {
+                            tracing::info!("[netns] attached 127.0.0.1:{port} inside {ns_path} (ino={})", sig.1);
+                            let tx_ns = tx.clone();
+                            let ns_label = ns_path.clone();
+                            let handle = tokio::spawn(async move {
+                                loop {
+                                    match tokio_l.accept().await {
+                                        Ok((stream, peer)) => {
+                                            let _ = stream.set_nodelay(true);
+                                            if tx_ns.send((stream, peer)).await.is_err() {
+                                                break;
                                             }
                                         }
-                                    });
-                                    active.insert(key, (sig.0, sig.1, handle));
+                                        Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                        }
+                                        Err(e) => {
+                                            tracing::debug!("[netns] accept error in {ns_label}: {e}");
+                                            break;
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        if let Some((_, _, old)) = active.remove(&key) {
-                            old.abort();
+                            });
+                            active.insert(ns_path, (sig.0, sig.1, handle));
                         }
                     }
                 }

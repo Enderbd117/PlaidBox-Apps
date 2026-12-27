@@ -177,10 +177,57 @@
     font-size: 12.5px; line-height: 1.5; text-align: left;
     display: flex; align-items: flex-start; gap: 9px;
   }
+  .pair-note.hidden { display: none; }
   .pair-note.highlight {
     background: var(--accent-soft); border-color: var(--accent-border); color: var(--text);
   }
   .pair-note svg { flex-shrink: 0; margin-top: 2px; color: var(--accent); }
+
+  /* Contextual Wired USB Trust / Unlock / Auth Guide (only shown when wired USB is active) */
+  .wired-guide {
+    display: none; width: 100%; margin-bottom: 16px; padding: 13px 15px;
+    border-radius: 14px; border: 1px solid var(--accent-border);
+    background: var(--accent-soft); color: var(--text);
+    text-align: left; flex-direction: column; gap: 9px;
+  }
+  .wired-guide.show { display: flex; }
+  .wired-guide.tone-warn {
+    background: rgba(245, 158, 11, 0.11);
+    border-color: rgba(245, 158, 11, 0.36);
+  }
+  .wired-guide.tone-ok {
+    background: rgba(34, 197, 94, 0.10);
+    border-color: rgba(34, 197, 94, 0.34);
+  }
+  .wired-guide-head {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13.5px; font-weight: 700; line-height: 1.35;
+  }
+  .wired-guide-dot {
+    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+    background: var(--accent);
+  }
+  .wired-guide.tone-warn .wired-guide-dot { background: var(--warn); }
+  .wired-guide.tone-ok .wired-guide-dot { background: var(--ok); }
+  .wired-guide-body {
+    font-size: 12.5px; line-height: 1.55; color: var(--text);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .wired-guide-step {
+    display: flex; align-items: flex-start; gap: 6px;
+  }
+  .wired-guide-recovery {
+    display: none; padding-top: 9px; margin-top: 2px;
+    border-top: 1px solid var(--border);
+    flex-direction: column; gap: 7px;
+  }
+  .wired-guide-recovery.show { display: flex; }
+  .wired-guide-hint {
+    font-size: 11.5px; color: var(--sub); line-height: 1.4;
+  }
+  .wired-guide-actions {
+    display: flex; flex-wrap: wrap; gap: 8px;
+  }
 
   /* Unified Wireless Toggle Row */
   .toggle-row {
@@ -445,17 +492,32 @@
     <div class="step-strip">
       <div class="step-node" id="step-1">
         <span class="step-dot" id="step-1-dot">1</span>
-        <span class="step-lbl">蓝牙待命</span>
+        <span class="step-lbl" id="step-1-lbl">蓝牙待命</span>
       </div>
       <div class="step-line" id="line-1"></div>
       <div class="step-node" id="step-2">
         <span class="step-dot" id="step-2-dot">2</span>
-        <span class="step-lbl">5GHz 专网</span>
+        <span class="step-lbl" id="step-2-lbl">5GHz 专网</span>
       </div>
       <div class="step-line" id="line-2"></div>
       <div class="step-node" id="step-3">
         <span class="step-dot" id="step-3-dot">3</span>
-        <span class="step-lbl">投屏就绪</span>
+        <span class="step-lbl" id="step-3-lbl">投屏就绪</span>
+      </div>
+    </div>
+
+    <div class="wired-guide" id="wired-guide">
+      <div class="wired-guide-head">
+        <span class="wired-guide-dot"></span>
+        <span id="wired-guide-title"></span>
+      </div>
+      <div class="wired-guide-body" id="wired-guide-body"></div>
+      <div class="wired-guide-recovery" id="wired-guide-recovery">
+        <div class="wired-guide-hint" id="wired-guide-hint">长时间未弹出提示或卡住？可一键重置恢复：</div>
+        <div class="wired-guide-actions">
+          <button type="button" class="btn sm btn-reset-trust" onclick="resetUsbTrust()">重置手机信任</button>
+          <button type="button" class="btn sm btn-usb-recover" onclick="recoverUsbPower()">重置手套箱 USB 供电</button>
+        </div>
       </div>
     </div>
 
@@ -534,8 +596,8 @@
       <div id="trouble-body">
         <div class="telem-line" id="telem-line">引擎初始化中…</div>
         <div class="btn-grid-2">
-          <button class="btn sm" onclick="recoverUsbPower()">重置手套箱 USB</button>
-          <button class="btn sm" onclick="resetUsbTrust()">重新配对手机信任</button>
+          <button class="btn sm btn-usb-recover" onclick="recoverUsbPower()">重置手套箱 USB 供电</button>
+          <button class="btn sm btn-reset-trust" onclick="resetUsbTrust()">重置手机信任</button>
           <button class="btn sm" onclick="sendAction('restart')">重启连接会话</button>
           <button class="btn sm" onclick="openManualMfi()">更换 MFi 证书</button>
         </div>
@@ -551,7 +613,9 @@
   'use strict';
   const API = 'http://127.0.0.1:49530';
   const WS_URL = 'ws://127.0.0.1:49530/ws';
-  const UI_VERSION = '1.0.14';
+  const UI_VERSION = '1.0.15';
+  const WS_BACKOFF_MS = [400, 800, 1500, 2500];
+  const KEYFRAME_MIN_INTERVAL_MS = 1500;
 
   const canvas = document.getElementById('cp-canvas');
   const ctx = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
@@ -561,6 +625,24 @@
   const audioEl = document.getElementById('cp-audio-el');
 
   let ws = null;
+  let wsGen = 0;
+  let wsReconnectTimer = null;
+  let wsReconnectAttempt = 0;
+  let wsConnectedAt = 0;
+  let lastVideoFrameAt = 0;
+  let lastVisibleAt = Date.now();
+  let streamBecameActiveAt = 0;
+  let lastWatchdogReconnectAt = 0;
+  let wsWatchdogStreak = 0;
+  let lastStatusFramesTotal = 0;
+  let wsVideoFramesRx = 0;
+  let lastPollWsVideoFramesRx = 0;
+  let missedFramesFirstSeenAt = 0;
+  let lastKeyframeReqAt = 0;
+  let lastDecoderErrAt = 0;
+  let decoderRebuildTimer = null;
+  const activePointers = new Map();
+
   let decoder = null;
   let currentCodecStr = 'avc1.64002a';
   let awaitingKeyFrame = true;
@@ -581,6 +663,10 @@
   let manualMfiOpen = false;
   let wirelessBusy = false;
   let prefsSaving = false;
+  let usbRecoverBusy = false;
+  let usbRecoverCooldownUntil = 0;
+  let resetTrustBusy = false;
+  let resetTrustCooldownUntil = 0;
 
   // ---- Real-Time AudioWorklet Engine + Decoupled Silent MediaSession Bridge ----
   let audioCtx = null;
@@ -748,6 +834,13 @@
         });
         // Direct pipe to hardware audioCtx.destination (zero WebRTC MediaStreamDestination resampling!)
         node.connect(ctxAudio.destination);
+        node.onprocessorerror = (err) => {
+          console.warn('[carplay] AudioWorklet processor error, falling back:', err);
+          workletReady = false;
+          workletFailed = true;
+          try { node.disconnect(); } catch (_) {}
+          if (workletNode === node) workletNode = null;
+        };
         workletNode = node;
         workletReady = true;
         node.port.postMessage({ type: 'mute', muted: btBypassActive });
@@ -807,7 +900,7 @@
         silentKeepaliveSrc.connect(mediaStreamDest);
         silentKeepaliveSrc.start();
       }
-      if (audioCtx.state === 'suspended') {
+      if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
         audioCtx.resume().then(() => {
           if (statusLoadedOnce && !btBypassActive) {
             resumeSilentMediaSessionAnchor();
@@ -1144,7 +1237,53 @@
     phase: lastStatus ? lastStatus.phase : 'INIT',
   });
 
-  // ---- Video WebCodecs Renderer ----
+  // ---- Video WebCodecs Renderer & Self-Healing ----
+  function isStreamExpectedActive() {
+    return !!(
+      hasLiveVideo
+      || (lastStatus && lastStatus.video && lastStatus.video.stream_active)
+      || (lastVideoFrameAt > 0 && (Date.now() - lastVideoFrameAt) < 3000)
+    );
+  }
+
+  function requestKeyframe(reason, bypassThrottle) {
+    if (!isStreamExpectedActive()) return;
+    const now = Date.now();
+    if (!bypassThrottle && (now - lastKeyframeReqAt) < KEYFRAME_MIN_INTERVAL_MS) return;
+    lastKeyframeReqAt = now;
+    if (!sendWsJson({ type: 'request_keyframe' })) {
+      apiFetch('/api/control', {
+        method: 'POST',
+        timeoutMs: 4000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'keyframe' }),
+      }).catch(() => {});
+    }
+  }
+
+  function resetVideoDecoderForReconnect() {
+    clearTimeout(decoderRebuildTimer);
+    decoderRebuildTimer = null;
+    if (pendingFrame) {
+      try { pendingFrame.close(); } catch (_) {}
+      pendingFrame = null;
+    }
+    try { if (decoder && decoder.state !== 'closed') decoder.close(); } catch (_) {}
+    decoder = null;
+    awaitingKeyFrame = true;
+    framesFedSinceOut = 0;
+    firstFedNoOutMs = 0;
+  }
+
+  function resetAudioForReconnect() {
+    preWorkletQueue.length = 0;
+    if (workletNode && workletReady) {
+      try { workletNode.port.postMessage({ type: 'flush', kind: 255 }); } catch (_) {}
+    }
+    flushFallbackAudio(255);
+    resetAudioDecoderSlot(255);
+  }
+
   function scheduleDimUi() {
     clearTimeout(dimTimer);
     fabGear.classList.remove('dimmed');
@@ -1187,50 +1326,99 @@
     }
   }
 
-  function configureDecoder(codecStr) {
+  function configureDecoder(codecStr, requestFreshKey) {
     currentCodecStr = codecStr || 'avc1.64002a';
     if (typeof VideoDecoder === 'undefined') return;
+    clearTimeout(decoderRebuildTimer);
+    decoderRebuildTimer = null;
+    if (pendingFrame) {
+      try { pendingFrame.close(); } catch (_) {}
+      pendingFrame = null;
+    }
     try { if (decoder && decoder.state !== 'closed') decoder.close(); } catch (_) {}
+    decoder = null;
     awaitingKeyFrame = true;
     framesFedSinceOut = 0;
     firstFedNoOutMs = 0;
-    const hwMode = runtimeForceSoftware ? 'prefer-software' : 'prefer-hardware';
 
-    decoder = new VideoDecoder({
-      output(frame) {
-        if (pendingFrame) { try { pendingFrame.close(); } catch (_) {} }
-        pendingFrame = frame;
-        if (!rafScheduled) {
-          rafScheduled = true;
-          requestAnimationFrame(renderPending);
+    const createAndConfigure = (useSoftware) => {
+      const dec = new VideoDecoder({
+        output(frame) {
+          if (pendingFrame) { try { pendingFrame.close(); } catch (_) {} }
+          pendingFrame = frame;
+          if (!rafScheduled) {
+            rafScheduled = true;
+            requestAnimationFrame(renderPending);
+          }
+        },
+        error(err) {
+          if (decoder !== dec) return;
+          console.warn('[carplay] VideoDecoder error:', err);
+          if (!runtimeForceSoftware) runtimeForceSoftware = true;
+          awaitingKeyFrame = true;
+          const now = Date.now();
+          const delayMs = (now - lastDecoderErrAt) < 250 ? 150 : 0;
+          lastDecoderErrAt = now;
+          clearTimeout(decoderRebuildTimer);
+          decoderRebuildTimer = setTimeout(() => {
+            configureDecoder(currentCodecStr, true);
+          }, delayMs);
+        },
+      });
+      dec.configure({
+        codec: currentCodecStr,
+        optimizeForLatency: true,
+        hardwareAcceleration: useSoftware ? 'prefer-software' : 'prefer-hardware',
+      });
+      return dec;
+    };
+
+    try {
+      decoder = createAndConfigure(runtimeForceSoftware);
+    } catch (e) {
+      console.warn('[carplay] VideoDecoder configure failed, retrying software:', e);
+      if (!runtimeForceSoftware) {
+        runtimeForceSoftware = true;
+        try {
+          decoder = createAndConfigure(true);
+        } catch (e2) {
+          console.warn('[carplay] Software VideoDecoder configure failed:', e2);
+          decoder = null;
         }
-      },
-      error(err) {
-        console.warn('[carplay] VideoDecoder error:', err);
-        if (!runtimeForceSoftware) runtimeForceSoftware = true;
-        awaitingKeyFrame = true;
-        configureDecoder(currentCodecStr);
-        sendWsJson({ type: 'request_keyframe' });
-      },
-    });
-    decoder.configure({
-      codec: currentCodecStr,
-      optimizeForLatency: true,
-      hardwareAcceleration: hwMode,
-    });
+      }
+    }
+
+    if (requestFreshKey) {
+      requestKeyframe('decoder-rebuild', false);
+    }
   }
 
   function feedVideoFrame(buf) {
     if (buf.byteLength < 11) return;
+    lastVideoFrameAt = Date.now();
+    wsVideoFramesRx++;
+    wsWatchdogStreak = 0;
+    missedFramesFirstSeenAt = 0;
     const view = new DataView(buf);
     const flags = view.getUint8(1);
     const isIdr = (flags & 0x01) !== 0;
     const ptsUs = Number(view.getBigUint64(2, false));
     const payload = new Uint8Array(buf, 10);
 
-    if (!decoder || decoder.state !== 'configured') configureDecoder(currentCodecStr);
-    if (awaitingKeyFrame && !isIdr) return;
+    if (!decoder || decoder.state === 'closed' || decoder.state !== 'configured') {
+      configureDecoder(currentCodecStr, !isIdr);
+      if (!decoder || decoder.state !== 'configured') return;
+    }
+    if (awaitingKeyFrame && !isIdr) {
+      requestKeyframe('awaiting-idr', false);
+      return;
+    }
     if (isIdr) awaitingKeyFrame = false;
+
+    if (decoder.decodeQueueSize > 16) {
+      configureDecoder(currentCodecStr, true);
+      return;
+    }
 
     // Silent automatic Drive-gear hardware decoder stall protection
     if (!runtimeForceSoftware) {
@@ -1238,8 +1426,7 @@
       framesFedSinceOut++;
       if (framesFedSinceOut > 12 && (performance.now() - firstFedNoOutMs) > 650) {
         runtimeForceSoftware = true;
-        configureDecoder(currentCodecStr);
-        sendWsJson({ type: 'request_keyframe' });
+        configureDecoder(currentCodecStr, true);
         return;
       }
     }
@@ -1249,28 +1436,75 @@
         timestamp: ptsUs,
         data: payload,
       }));
-    } catch (_) {
-      awaitingKeyFrame = true;
-      sendWsJson({ type: 'request_keyframe' });
+    } catch (err) {
+      console.warn('[carplay] VideoDecoder decode() threw, rebuilding:', err);
+      configureDecoder(currentCodecStr, true);
     }
   }
 
   function sendWsJson(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
+      try {
+        ws.send(JSON.stringify(obj));
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function scheduleWsReconnect() {
+    if (wsReconnectTimer) return;
+    const delay = WS_BACKOFF_MS[Math.min(wsReconnectAttempt, WS_BACKOFF_MS.length - 1)];
+    wsReconnectAttempt++;
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectWs();
+    }, delay);
+  }
+
+  function reconnectWsNow(reason) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+    wsReconnectAttempt = 0;
+    missedFramesFirstSeenAt = 0;
+    lastPollWsVideoFramesRx = wsVideoFramesRx;
+    resetVideoDecoderForReconnect();
+    resetAudioForReconnect();
+    releaseAllPointers();
+    connectWs();
+    if (isStreamExpectedActive()) {
+      requestKeyframe(reason || 'ws-reconnect', false);
     }
   }
 
   function connectWs() {
-    try { if (ws) ws.close(); } catch (_) {}
-    ws = new WebSocket(WS_URL);
-    ws.binaryType = 'arraybuffer';
-    ws.onopen = () => {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+    const myGen = ++wsGen;
+    const prev = ws;
+    ws = null;
+    if (prev) {
+      try { prev.onopen = prev.onmessage = prev.onclose = prev.onerror = null; } catch (_) {}
+      try { prev.close(); } catch (_) {}
+    }
+    const sock = new WebSocket(WS_URL);
+    sock.binaryType = 'arraybuffer';
+    ws = sock;
+    sock.onopen = () => {
+      if (myGen !== wsGen) { try { sock.close(); } catch (_) {} return; }
+      wsReconnectAttempt = 0;
+      wsConnectedAt = Date.now();
+      missedFramesFirstSeenAt = 0;
+      lastPollWsVideoFramesRx = wsVideoFramesRx;
+      awaitingKeyFrame = true;
       syncNightMode(true);
       window.ensureAudioReady(false);
+      if (isStreamExpectedActive()) {
+        requestKeyframe('ws-open', false);
+      }
     };
-    ws.onmessage = (ev) => {
-      if (typeof ev.data === 'string') return;
+    sock.onmessage = (ev) => {
+      if (myGen !== wsGen || typeof ev.data === 'string') return;
       const arr = new Uint8Array(ev.data);
       if (arr.length < 3) return;
       const tag = arr[0];
@@ -1278,9 +1512,9 @@
         const slen = arr[2];
         const codecStr = new TextDecoder().decode(arr.slice(3, 3 + slen));
         if (codecStr && codecStr !== currentCodecStr) {
-          configureDecoder(codecStr);
+          configureDecoder(codecStr, false);
         } else if (!decoder || decoder.state !== 'configured') {
-          configureDecoder(codecStr || 'avc1.64002a');
+          configureDecoder(codecStr || 'avc1.64002a', false);
         }
       } else if (tag === 0x02) {
         feedVideoFrame(ev.data);
@@ -1290,20 +1524,47 @@
         handleAudioControlPacket(ev.data);
       }
     };
-    ws.onclose = () => {
-      preWorkletQueue.length = 0;
-      if (workletNode && workletReady) {
-        try { workletNode.port.postMessage({ type: 'flush', kind: 255 }); } catch (_) {}
-      }
-      flushFallbackAudio(255);
-      resetAudioDecoderSlot(255);
-      setTimeout(connectWs, 1500);
+    sock.onclose = () => {
+      if (myGen !== wsGen) return;
+      ws = null;
+      resetVideoDecoderForReconnect();
+      resetAudioForReconnect();
+      releaseAllPointers();
+      scheduleWsReconnect();
     };
-    ws.onerror = () => { try { ws.close(); } catch (_) {} };
+    sock.onerror = () => {
+      if (myGen !== wsGen) return;
+      try { sock.close(); } catch (_) {}
+    };
   }
 
+  function handleForegroundResume(reason) {
+    lastVisibleAt = Date.now();
+    if (!btBypassActive) {
+      window.ensureAudioReady(false);
+    }
+    if (!isStreamExpectedActive()) return;
+    if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
+      reconnectWsNow('resume-' + reason);
+      return;
+    }
+    if (!decoder || decoder.state !== 'configured') {
+      configureDecoder(currentCodecStr, false);
+    }
+    requestKeyframe('resume-' + reason, false);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      releaseAllPointers();
+    } else {
+      handleForegroundResume('visibility');
+    }
+  });
+  window.addEventListener('focus', () => handleForegroundResume('focus'));
+  window.addEventListener('blur', () => releaseAllPointers());
+
   // ---- Aspect-Ratio Accurate 2-Finger Multi-Touch HID Mapping ----
-  const activePointers = new Map();
   function allocSlot() {
     const used = new Set(Array.from(activePointers.values()).map(v => v.slot));
     for (let s = 0; s < 2; s++) if (!used.has(s)) return s;
@@ -1338,6 +1599,16 @@
     if (contacts.length > 0) sendWsJson({ type: 'touch', contacts });
   }
 
+  function releaseAllPointers() {
+    if (activePointers.size === 0) return;
+    const contacts = [];
+    for (const p of activePointers.values()) {
+      contacts.push({ slot: p.slot, state: 'up', x: p.x, y: p.y });
+    }
+    activePointers.clear();
+    if (contacts.length > 0) sendWsJson({ type: 'touch', contacts });
+  }
+
   canvas.addEventListener('pointerdown', (e) => {
     if (!hasLiveVideo) return;
     e.preventDefault();
@@ -1359,14 +1630,22 @@
   function endPointer(e) {
     const p = activePointers.get(e.pointerId);
     if (!p) return;
-    e.preventDefault();
-    const pos = mapClientToNorm(e.clientX, e.clientY);
-    p.x = pos.x; p.y = pos.y;
+    if (e.cancelable) e.preventDefault();
+    if (e.type !== 'lostpointercapture' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+      const pos = mapClientToNorm(e.clientX, e.clientY);
+      p.x = pos.x; p.y = pos.y;
+    }
     emitTouch(e.pointerId, 'up');
     activePointers.delete(e.pointerId);
+    try {
+      if (canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch (_) {}
   }
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
+  canvas.addEventListener('lostpointercapture', endPointer);
 
   // ---- Tesla Native :9010 Day/Night Theme Sync ----
   let teslaDarkMode = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : true;
@@ -1443,12 +1722,51 @@
   }
 
   // ---- Status & UI State Rendering (Scheme A) ----
-  function setStep(num, stateCls) {
+  function setStep(num, stateCls, labelText) {
     const el = document.getElementById('step-' + num);
     const dot = document.getElementById('step-' + num + '-dot');
+    const lbl = document.getElementById('step-' + num + '-lbl');
     if (!el || !dot) return;
     el.className = 'step-node' + (stateCls ? (' ' + stateCls) : '');
     dot.textContent = stateCls === 'done' ? '✓' : String(num);
+    if (lbl && labelText) lbl.textContent = labelText;
+  }
+
+  function renderWiredGuide(opts) {
+    const box = document.getElementById('wired-guide');
+    const titleEl = document.getElementById('wired-guide-title');
+    const bodyEl = document.getElementById('wired-guide-body');
+    const recBox = document.getElementById('wired-guide-recovery');
+    const hintEl = document.getElementById('wired-guide-hint');
+    if (!box || !titleEl || !bodyEl || !recBox) return;
+
+    if (!opts || !opts.show) {
+      box.className = 'wired-guide';
+      recBox.className = 'wired-guide-recovery';
+      return;
+    }
+
+    box.className = 'wired-guide show' + (opts.tone ? (' ' + opts.tone) : '');
+    titleEl.textContent = opts.title || '';
+    bodyEl.innerHTML = '';
+    const lines = Array.isArray(opts.lines) ? opts.lines : [];
+    lines.forEach((txt) => {
+      const row = document.createElement('div');
+      row.className = 'wired-guide-step';
+      row.textContent = txt;
+      bodyEl.appendChild(row);
+    });
+    if (opts.recoveryHint && hintEl) hintEl.textContent = opts.recoveryHint;
+    recBox.className = 'wired-guide-recovery' + (opts.showRecovery ? ' show' : '');
+    syncRecoveryButtons();
+  }
+
+  function syncRecoveryButtons() {
+    const now = Date.now();
+    const disableTrust = resetTrustBusy || now < resetTrustCooldownUntil;
+    const disableUsb = usbRecoverBusy || now < usbRecoverCooldownUntil;
+    document.querySelectorAll('.btn-reset-trust').forEach((b) => { b.disabled = disableTrust; });
+    document.querySelectorAll('.btn-usb-recover').forEach((b) => { b.disabled = disableUsb; });
   }
 
   function computeWirelessEnabled(st) {
@@ -1536,10 +1854,56 @@
       const btSwitching = wirelessBusy || !!wp.switching;
       const wirelessOn = computeWirelessEnabled(st);
       const hasUsbIphone = Array.isArray(st.usb_iphones) && st.usb_iphones.length > 0;
+      const hasUsbApple = Array.isArray(st.usb_bus_devices) && st.usb_bus_devices.some((d) => d && d.is_apple);
+      const usbDetected = hasUsbIphone || hasUsbApple;
       const hasPairedBefore = !!(st.airplay_paired || st.lockdown_paired);
       const phase = st.phase || '';
+      const streamActive = !!(st.video && st.video.stream_active);
       const activeConnecting = phase === 'WIFI_JOINING' || phase === 'IAP2_MFI_AUTH'
         || phase === 'BT_CALLING' || phase === 'PAIRING';
+
+      // WebSocket /ws Liveness Watchdog (only active while daemon reports stream_active)
+      if (streamActive) {
+        const daemonFrames = (st.video && typeof st.video.frames_total === 'number') ? st.video.frames_total : -1;
+        const nowMs = Date.now();
+        if (streamBecameActiveAt === 0) streamBecameActiveAt = nowMs;
+        const wsGotNoFramesSinceLastPoll = wsVideoFramesRx === lastPollWsVideoFramesRx;
+        if (
+          daemonFrames >= 0
+          && daemonFrames > lastStatusFramesTotal
+          && wsGotNoFramesSinceLastPoll
+          && (nowMs - Math.max(lastVideoFrameAt, streamBecameActiveAt)) > 2500
+        ) {
+          if (missedFramesFirstSeenAt === 0) missedFramesFirstSeenAt = nowMs;
+        }
+        const wsIsOpen = !!(ws && ws.readyState === WebSocket.OPEN);
+        const wsIsConnecting = !!(ws && ws.readyState === WebSocket.CONNECTING);
+        const refAt = Math.max(lastVideoFrameAt, wsConnectedAt, lastVisibleAt, streamBecameActiveAt);
+        const staleMs = nowMs - refAt;
+        const watchdogCooldownMs = Math.min(20000, 4000 * Math.pow(2, Math.min(wsWatchdogStreak, 2)));
+        const confirmedMissedFrames = missedFramesFirstSeenAt > 0 && (nowMs - missedFramesFirstSeenAt) >= 1800;
+
+        if (!wsIsOpen && !wsIsConnecting && (nowMs - lastWatchdogReconnectAt) >= 2000) {
+          lastWatchdogReconnectAt = nowMs;
+          wsWatchdogStreak++;
+          reconnectWsNow('watchdog-ws-closed');
+        } else if (wsIsOpen && !document.hidden && staleMs > 4000 && (nowMs - lastWatchdogReconnectAt) >= watchdogCooldownMs) {
+          if (!hasLiveVideo || confirmedMissedFrames || daemonFrames < 0) {
+            lastWatchdogReconnectAt = nowMs;
+            wsWatchdogStreak++;
+            reconnectWsNow('watchdog-video-stale');
+          }
+        }
+        if (daemonFrames >= 0) lastStatusFramesTotal = daemonFrames;
+        lastPollWsVideoFramesRx = wsVideoFramesRx;
+      } else {
+        wsWatchdogStreak = 0;
+        lastStatusFramesTotal = 0;
+        lastPollWsVideoFramesRx = wsVideoFramesRx;
+        missedFramesFirstSeenAt = 0;
+        lastVideoFrameAt = 0;
+        streamBecameActiveAt = 0;
+      }
 
       // Update unified wireless switches (Idle + Modal)
       ['wait-wireless-sw', 'modal-wireless-sw'].forEach((id) => {
@@ -1561,55 +1925,163 @@
       document.getElementById('wait-wireless-sub').textContent = wSub;
       document.getElementById('modal-wireless-sub').textContent = wSub;
 
-      // Highlight first-time wired pairing hint when not yet paired
-      document.getElementById('first-pair-note').classList.toggle('highlight', !hasPairedBefore);
-
-      // Headline & 3-Step live progress
+      // Headline, 3-Step live progress & Contextual Wired Trust/Unlock/Auth Guidance
       const titleEl = document.getElementById('wait-title');
       const subEl = document.getElementById('wait-sub');
       const line1 = document.getElementById('line-1');
       const line2 = document.getElementById('line-2');
+      const firstPairNote = document.getElementById('first-pair-note');
       const btReady = !!(wp.native_bluez_active || wp.bluez_dbus_ready);
+      const isWiredWaitingPhase = phase === 'WAITING' || phase === 'WAIT_CABLE'
+        || phase === 'WAIT_WIRELESS' || phase === 'WAIT_HOTSPOT'
+        || phase === 'WAIT_BT_DONGLE' || phase === 'IDLE' || phase === '';
 
-      if (st.video && st.video.stream_active) {
+      let showWiredGuide = false;
+      if (streamActive) {
         titleEl.textContent = 'CarPlay 投屏中';
         subEl.textContent = '正在恢复全屏画面…';
-        setStep(1, 'done'); setStep(2, 'done'); setStep(3, 'done');
+        setStep(1, 'done', usbDetected ? 'USB 接入' : '蓝牙待命');
+        setStep(2, 'done', usbDetected ? '已信任' : '5GHz 专网');
+        setStep(3, 'done', '投屏就绪');
         line1.className = 'step-line done'; line2.className = 'step-line done';
+        renderWiredGuide({ show: false });
       } else if (btSwitching) {
         titleEl.textContent = '正在配置无线通道…';
         subEl.textContent = '正在无损切换原车蓝牙与 5GHz 专网，请稍候';
-        setStep(1, 'active'); setStep(2, ''); setStep(3, '');
+        setStep(1, 'active', '蓝牙待命'); setStep(2, '', '5GHz 专网'); setStep(3, '', '投屏就绪');
         line1.className = 'step-line'; line2.className = 'step-line';
-      } else if (hasUsbIphone && !st.lockdown_paired) {
-        titleEl.textContent = '请在 iPhone 上点击「信任」';
-        subEl.textContent = '检测到手套箱 USB 已接入 iPhone，解锁手机并输入锁屏密码即可启动';
-        setStep(1, 'done'); setStep(2, 'active'); setStep(3, '');
+        renderWiredGuide({ show: false });
+      } else if (phase === 'IPHONE_LOCKED') {
+        showWiredGuide = true;
+        titleEl.textContent = '请先解锁 iPhone 屏幕';
+        subEl.textContent = '已检测到有线 iPhone，解锁手机后将自动继续建立 CarPlay';
+        setStep(1, 'done', 'USB 接入'); setStep(2, 'active', '解锁手机'); setStep(3, '', '自动投屏');
         line1.className = 'step-line done'; line2.className = 'step-line';
-      } else if (hasUsbIphone || activeConnecting) {
-        titleEl.textContent = '正在建立 CarPlay 连接…';
-        subEl.textContent = hasUsbIphone ? '手套箱 USB 通道握手进行中' : '手机正在通过车载 5GHz 专网建立 CarPlay 投屏';
-        setStep(1, 'done'); setStep(2, 'done'); setStep(3, 'active');
+        renderWiredGuide({
+          show: true,
+          tone: 'tone-warn',
+          title: 'iPhone 当前处于锁屏状态',
+          lines: [
+            '请先点亮并解锁 iPhone 屏幕（若锁屏超过 1 小时且系统「USB 配件」关闭，解锁后将自动唤醒数据通道）。',
+          ],
+          showRecovery: true,
+          recoveryHint: '解锁后仍无反应？可一键重置恢复：',
+        });
+      } else if (phase === 'LOCKDOWN_TRUST') {
+        showWiredGuide = true;
+        titleEl.textContent = '请在 iPhone 上点击「信任」';
+        subEl.textContent = '检测到手套箱 USB 已接入 iPhone，完成信任授权后将自动切入 CarPlay';
+        setStep(1, 'done', 'USB 接入'); setStep(2, 'active', '点击信任'); setStep(3, '', '自动投屏');
+        line1.className = 'step-line done'; line2.className = 'step-line';
+        renderWiredGuide({
+          show: true,
+          tone: '',
+          title: '有线 CarPlay 信任确认（三步完成）',
+          lines: [
+            '① 保持 iPhone 解锁并停留在主屏幕',
+            '② 点击弹窗「信任」并输入手机锁屏密码',
+            '③ 信任完成后无需拔线，车机将自动切入 CarPlay',
+          ],
+          showRecovery: true,
+          recoveryHint: '手机未弹出「信任」或输入密码后卡住？可一键恢复：',
+        });
+      } else if (phase === 'IAP2_MFI_AUTH') {
+        showWiredGuide = true;
+        titleEl.textContent = '正在拉起 CarPlay 画面…';
+        subEl.textContent = '手机已信任，正在完成 CarPlay 加密握手并拉起画面，请勿拔线…';
+        setStep(1, 'done', usbDetected ? 'USB 接入' : '通道就绪');
+        setStep(2, 'done', '已信任');
+        setStep(3, 'active', '加密握手');
         line1.className = 'step-line done'; line2.className = 'step-line lit';
+        renderWiredGuide({
+          show: true,
+          tone: 'tone-ok',
+          title: '手机已信任 · 正在加密握手',
+          lines: [
+            '手机已信任，正在完成 CarPlay 加密握手并拉起画面，请勿拔线…',
+          ],
+          showRecovery: false,
+        });
+      } else if (usbDetected && !st.lockdown_paired && (phase === 'PAIRING' || hasUsbIphone)) {
+        showWiredGuide = true;
+        titleEl.textContent = '请在 iPhone 上点击「信任」';
+        subEl.textContent = '检测到手套箱 USB 已接入 iPhone，完成信任授权后将自动切入 CarPlay';
+        setStep(1, 'done', 'USB 接入'); setStep(2, 'active', '点击信任'); setStep(3, '', '自动投屏');
+        line1.className = 'step-line done'; line2.className = 'step-line';
+        renderWiredGuide({
+          show: true,
+          tone: '',
+          title: '有线 CarPlay 信任确认（三步完成）',
+          lines: [
+            '① 保持 iPhone 解锁并停留在主屏幕',
+            '② 点击弹窗「信任」并输入手机锁屏密码',
+            '③ 信任完成后无需拔线，车机将自动切入 CarPlay',
+          ],
+          showRecovery: true,
+          recoveryHint: '手机未弹出「信任」或输入密码后卡住？可一键恢复：',
+        });
+      } else if (usbDetected && isWiredWaitingPhase) {
+        showWiredGuide = true;
+        titleEl.textContent = '已检测到有线 iPhone';
+        subEl.textContent = st.usb_diagnosis_zh || '正在协商手套箱 USB 数据通道，请保持 iPhone 解锁';
+        setStep(1, 'done', 'USB 接入'); setStep(2, 'active', '通道协商'); setStep(3, '', '自动投屏');
+        line1.className = 'step-line lit'; line2.className = 'step-line';
+        renderWiredGuide({
+          show: true,
+          tone: 'tone-warn',
+          title: '已检测到手套箱 USB iPhone',
+          lines: [
+            '请保持 iPhone 屏幕解锁，等待弹出「信任此电脑」或自动切入 CarPlay。',
+          ],
+          showRecovery: true,
+          recoveryHint: '若等待超过 10 秒无反应，可尝试一键恢复：',
+        });
+      } else if (usbDetected || activeConnecting) {
+        showWiredGuide = usbDetected;
+        titleEl.textContent = '正在建立 CarPlay 连接…';
+        subEl.textContent = usbDetected
+          ? '手机已信任，正在完成 CarPlay 加密握手并拉起画面，请勿拔线…'
+          : '手机正在通过车载 5GHz 专网建立 CarPlay 投屏';
+        setStep(1, 'done', usbDetected ? 'USB 接入' : '蓝牙待命');
+        setStep(2, 'done', usbDetected ? '已信任' : '5GHz 专网');
+        setStep(3, 'active', '投屏就绪');
+        line1.className = 'step-line done'; line2.className = 'step-line lit';
+        renderWiredGuide(usbDetected ? {
+          show: true,
+          tone: 'tone-ok',
+          title: '正在完成有线 CarPlay 握手',
+          lines: ['手机已信任，正在完成 CarPlay 加密握手并拉起画面，请勿拔线…'],
+          showRecovery: false,
+        } : { show: false });
       } else if (wirelessOn) {
         titleEl.textContent = '正在等待 iPhone 连接';
         subEl.textContent = '保持手机蓝牙与 Wi-Fi 开启即可自动投屏，或直接插入手套箱数据线';
-        setStep(1, btReady ? 'done' : 'active');
-        setStep(2, ap.active ? 'active' : '');
-        setStep(3, '');
+        setStep(1, btReady ? 'done' : 'active', '蓝牙待命');
+        setStep(2, ap.active ? 'active' : '', '5GHz 专网');
+        setStep(3, '', '投屏就绪');
         line1.className = btReady ? 'step-line lit' : 'step-line';
         line2.className = 'step-line';
+        renderWiredGuide({ show: false });
       } else {
         titleEl.textContent = '请插入手套箱 USB 数据线';
         subEl.textContent = '插线即连 60fps；也可开启下方开关启用无线自动直连';
-        setStep(1, ''); setStep(2, ''); setStep(3, '');
+        setStep(1, '', '蓝牙待命'); setStep(2, '', '5GHz 专网'); setStep(3, '', '投屏就绪');
         line1.className = 'step-line'; line2.className = 'step-line';
+        renderWiredGuide({ show: false });
+      }
+
+      // Preserve first-time wired pairing hint for wireless / idle users without crowding active wired Trust steps
+      if (firstPairNote) {
+        firstPairNote.classList.toggle('hidden', showWiredGuide);
+        firstPairNote.classList.toggle('highlight', !hasPairedBefore);
       }
 
       // Live video teardown back to Idle
-      if ((!st.video || !st.video.stream_active) && hasLiveVideo) {
+      if (!streamActive && hasLiveVideo) {
         hasLiveVideo = false;
         measuredFps = 0;
+        releaseAllPointers();
+        resetVideoDecoderForReconnect();
         idleScreen.classList.remove('hidden');
         fabGear.classList.remove('visible', 'dimmed');
       }
@@ -1640,7 +2112,9 @@
 
   // ---- Modal & Settings Actions (Instant Apply) ----
   window.openSettings = () => {
+    releaseAllPointers();
     syncSettingsControls();
+    syncRecoveryButtons();
     document.getElementById('settings-mask').classList.add('open');
   };
   window.closeSettings = () => {
@@ -2008,29 +2482,57 @@
     }
   };
 
-  // ---- Troubleshooting Actions (Inside Settings Accordion) ----
+  // ---- Troubleshooting Actions (Settings Accordion + Contextual Wired Recovery) ----
   window.recoverUsbPower = async () => {
-    showToast('正在重置手套箱 USB 供电…', '');
+    const now = Date.now();
+    if (usbRecoverBusy || now < usbRecoverCooldownUntil) return;
+    usbRecoverBusy = true;
+    syncRecoveryButtons();
+    showToast('正在重置手套箱 USB 供电，请稍候…', '');
     try {
       const r = await apiFetch('/api/usb/recover', { method: 'POST', timeoutMs: 25000 });
-      showToast(r && r.ok ? '手套箱 USB 供电已重置' : ('恢复失败：' + ((r && r.error) || '')), r && r.ok ? 'ok' : 'err');
+      showToast(
+        r && r.ok
+          ? '手套箱 USB 供电已重置，请等待 3~5 秒重新识别 iPhone'
+          : ('手套箱 USB 恢复失败：' + ((r && r.error) || '未知错误')),
+        r && r.ok ? 'ok' : 'err'
+      );
       pollStatus();
     } catch (e) {
-      showToast(e.message || 'USB 恢复失败', 'err');
+      showToast(e.message || '手套箱 USB 恢复失败', 'err');
+    } finally {
+      usbRecoverBusy = false;
+      usbRecoverCooldownUntil = Date.now() + 2500;
+      syncRecoveryButtons();
+      setTimeout(syncRecoveryButtons, 2600);
     }
   };
   window.resetUsbTrust = async () => {
-    showToast('正在重置手机配对信任记录…', '');
+    const now = Date.now();
+    if (resetTrustBusy || now < resetTrustCooldownUntil) return;
+    resetTrustBusy = true;
+    syncRecoveryButtons();
+    showToast('正在重置手机配对信任记录，请稍候…', '');
     try {
       const r = await apiFetch('/api/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'reset_trust' }),
       });
-      showToast(r && r.ok ? '已重置信任记录，请插线解锁手机重新点「信任」' : '重置失败', r && r.ok ? 'ok' : 'err');
+      showToast(
+        r && r.ok
+          ? '已重置信任记录：请保持 iPhone 解锁停留在主屏幕，弹窗后点「信任」并输入密码'
+          : ('重置信任失败：' + ((r && r.error) || '未知错误')),
+        r && r.ok ? 'ok' : 'err'
+      );
       pollStatus();
     } catch (e) {
-      showToast(e.message || '重置失败', 'err');
+      showToast(e.message || '重置信任失败', 'err');
+    } finally {
+      resetTrustBusy = false;
+      resetTrustCooldownUntil = Date.now() + 2500;
+      syncRecoveryButtons();
+      setTimeout(syncRecoveryButtons, 2600);
     }
   };
   window.sendAction = async (action) => {

@@ -776,16 +776,39 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
         return Err(format!("初始化 /dev/vhci 控制器失败: {err}"));
     }
 
+    let shared_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
     let stop = Arc::new(AtomicBool::new(false));
     VHCI_RUNNING.store(true, Ordering::Release);
 
     let stop_tx = stop.clone();
+    let fd_tx = shared_fd.clone();
     let dev_tx = dev.clone();
     let iface_tx = iface.clone();
     let _ = std::thread::Builder::new().name("vhci-tx".to_owned()).spawn(move || {
         let mut buf = [0u8; 2048];
         while !stop_tx.load(Ordering::Acquire) {
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            let mut pfd = libc::pollfd {
+                fd: fd_tx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 500) };
+            if pr == 0 {
+                continue;
+            }
+            if pr < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            if (pfd.revents & libc::POLLIN) == 0 {
+                continue;
+            }
+            let n = unsafe { libc::read(fd_tx.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n <= 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -822,13 +845,13 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
             }
         }
         stop_tx.store(true, Ordering::Release);
-        unsafe { libc::close(fd) };
         iface_tx.release();
         dev_tx.close();
         VHCI_RUNNING.store(false, Ordering::Release);
     });
 
     let stop_evt = stop.clone();
+    let fd_evt = shared_fd.clone();
     let iface_evt = iface.clone();
     let _ = std::thread::Builder::new().name("vhci-evt".to_owned()).spawn(move || {
         while !stop_evt.load(Ordering::Acquire) {
@@ -837,7 +860,7 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
                     let mut out = Vec::with_capacity(1 + data.len());
                     out.push(0x04);
                     out.extend_from_slice(&data);
-                    let w = unsafe { libc::write(fd, out.as_ptr().cast(), out.len()) };
+                    let w = unsafe { libc::write(fd_evt.as_raw_fd(), out.as_ptr().cast(), out.len()) };
                     if w < 0 {
                         break;
                     }
@@ -850,6 +873,7 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
     });
 
     let stop_acl = stop;
+    let fd_acl = shared_fd;
     let iface_acl = iface;
     let _ = std::thread::Builder::new().name("vhci-acl".to_owned()).spawn(move || {
         while !stop_acl.load(Ordering::Acquire) {
@@ -858,7 +882,7 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
                     let mut out = Vec::with_capacity(1 + data.len());
                     out.push(0x02);
                     out.extend_from_slice(&data);
-                    let w = unsafe { libc::write(fd, out.as_ptr().cast(), out.len()) };
+                    let w = unsafe { libc::write(fd_acl.as_raw_fd(), out.as_ptr().cast(), out.len()) };
                     if w < 0 {
                         break;
                     }
@@ -1152,8 +1176,15 @@ impl TeslaBluezBluetooth {
             .await
             .map_err(|e| format!("查询 BlueZ 设备失败: {e}"))?;
 
-        let front_prefix = if is_native_front_bluez() {
-            front_adapter().map(|a| format!("{a}/"))
+        let front_prefix = if tokio::task::spawn_blocking(is_native_front_bluez)
+            .await
+            .unwrap_or(false)
+        {
+            tokio::task::spawn_blocking(front_adapter)
+                .await
+                .ok()
+                .flatten()
+                .map(|a| format!("{a}/"))
         } else {
             None
         };
