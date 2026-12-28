@@ -32,9 +32,16 @@ const BTPROTO_HCI: libc::c_int = 1;
 const BTPROTO_RFCOMM: libc::c_int = 3;
 const HCIDEVUP: libc::Ioctl = 0x4004_48c9u32 as libc::Ioctl;
 const HCIDEVDOWN: libc::Ioctl = 0x4004_48cau32 as libc::Ioctl;
+const HCIGETDEVINFO: libc::Ioctl = 0x8004_48d3u32 as libc::Ioctl;
+const HCI_FLAG_UP: u32 = 1 << 0;
 const IAP2_UUID_STR: &str = "00000000-deca-fade-deca-deafdecacafe";
 const BT_TYPE_STAGE_PATH: &str = "/run/appstore/bt-type-bluez";
-const BT_POWER_STAGE_PATH: &str = "/run/appstore/bt-power-mcu-bluez";
+const BT_POWER_MCU_STAGE_PATH: &str = "/run/appstore/bt-power-mcu-bluez";
+const BT_POWER_TCU_STAGE_PATH: &str = "/run/appstore/bt-power-tcu-bluez";
+const BT_S3_SUSPENDED_FLAG: &str = "/run/appstore/bt-s3-suspended";
+const BT_WOKE_MARKER: &str = "/run/appstore/services/carplay.native/bt_woke";
+const BT_POWER_FLOCK_PATH: &str = "/var/run/bt-power";
+const CARPLAY_RUN_BIN: &str = "/run/appstore/bin/carplay-d";
 
 static VHCI_RUNNING: AtomicBool = AtomicBool::new(false);
 static NATIVE_BT_SWITCH_LOCK: Mutex<()> = Mutex::new(());
@@ -110,11 +117,21 @@ struct SockAddrL2 {
     l2_bdaddr_type: u8,
 }
 
+#[repr(C)]
+struct HciDevInfoRaw {
+    dev_id: u16,
+    name: [u8; 8],
+    bdaddr: [u8; 6],
+    flags: u32,
+    _rest: [u8; 128],
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TeslaWirelessProbe {
     pub tesla_bt_type: String,
     pub oem_btd_running: bool,
     pub bluez_dbus_ready: bool,
+    pub bluez_adapter_powered: bool,
     pub native_bluez_supported: bool,
     pub native_bluez_active: bool,
     pub native_bluez_overridden: bool,
@@ -175,12 +192,153 @@ fn list_uart_hci_adapters() -> Vec<String> {
     out
 }
 
+fn is_proc_running(comm: &str) -> bool {
+    fs::read_dir("/proc")
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            fs::read_to_string(e.path().join("comm"))
+                .map(|c| c.trim() == comm)
+                .unwrap_or(false)
+        })
+}
+
+fn hci_index(name: &str) -> Option<libc::c_int> {
+    name.strip_prefix("hci").and_then(|s| s.parse::<libc::c_int>().ok())
+}
+
+fn is_hci_dev_up(idx: libc::c_int) -> Option<bool> {
+    let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
+    if hs < 0 {
+        return None;
+    }
+    let mut info = HciDevInfoRaw {
+        dev_id: idx as u16,
+        name: [0; 8],
+        bdaddr: [0; 6],
+        flags: 0,
+        _rest: [0; 128],
+    };
+    let rc = unsafe { libc::ioctl(hs, HCIGETDEVINFO, &mut info as *mut HciDevInfoRaw) };
+    unsafe { libc::close(hs) };
+    if rc < 0 {
+        None
+    } else {
+        Some((info.flags & HCI_FLAG_UP) != 0)
+    }
+}
+
+fn hci_dev_set_up(idx: libc::c_int, up: bool) {
+    let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
+    if hs >= 0 {
+        let req = if up { HCIDEVUP } else { HCIDEVDOWN };
+        let _ = unsafe { libc::ioctl(hs, req, idx as libc::c_ulong) };
+        unsafe { libc::close(hs) };
+    }
+}
+
+fn clock_monotonic_secs() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 && ts.tv_sec >= 0 {
+        ts.tv_sec as u64
+    } else {
+        0
+    }
+}
+
+fn all_uart_hcis_down(adapters: &[String]) -> bool {
+    adapters
+        .iter()
+        .all(|name| hci_index(name).and_then(is_hci_dev_up) == Some(false))
+}
+
 fn ensure_bt_reg_on_high() {
     let gpio_bin = ["/usr/bin/gpio", "/bin/gpio", "/sbin/gpio"]
         .into_iter()
         .find(|p| Path::new(p).exists())
         .unwrap_or("gpio");
     let _ = run_cmd_quiet(gpio_bin, &["BMP-BT-REG-ON", "1"]);
+}
+
+/// Executes `/usr/bin/bt-power <action>`, retrying when `bt-power` returns exit code 75
+/// (`flock -n 200` collision with `40-bluetooth` or `qtcar-bluetooth`).
+fn run_bt_power_with_retry(action: &str, max_wait: Duration) -> bool {
+    if !Path::new("/usr/bin/bt-power").exists() {
+        return false;
+    }
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let status = Command::new("/usr/bin/bt-power")
+            .arg(action)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match status {
+            Ok(st) if st.success() => return true,
+            Ok(st) if st.code() == Some(75) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Waits briefly until `/var/run/bt-power` is not locked by an in-flight `40-bluetooth` call.
+pub fn wait_bt_power_unlocked(max_wait: Duration) {
+    if !Path::new(BT_POWER_FLOCK_PATH).exists() {
+        return;
+    }
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        let Ok(file) = fs::OpenOptions::new().read(true).open(BT_POWER_FLOCK_PATH) else {
+            return;
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Returns `true` while `bt-power sleep` has marked the vehicle as entering S3 suspend.
+/// Uses `CLOCK_MONOTONIC` seconds stored inside the flag file (which PAUSES during S3 sleep!),
+/// so an overnight S3 sleep does NOT prematurely expire the flag at wake, while a 20s awake
+/// safety cap guarantees a crashed `bt-power wake` can never wedge wireless indefinitely.
+pub fn is_s3_suspend_in_progress() -> bool {
+    let Ok(raw) = fs::read_to_string(BT_S3_SUSPENDED_FLAG) else {
+        return false;
+    };
+    if let Some(mono_written) = raw
+        .trim()
+        .strip_prefix("mono=")
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        let now_mono = clock_monotonic_secs();
+        if now_mono.saturating_sub(mono_written) >= 20 {
+            let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
+            return false;
+        }
+        return true;
+    }
+    // Legacy/unexpected format fallback: expire after 20s wall clock
+    let age = fs::metadata(BT_S3_SUSPENDED_FLAG)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .unwrap_or_default();
+    if age >= Duration::from_secs(20) {
+        let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
+        return false;
+    }
+    true
 }
 
 /// Safely brings down and detaches UART `hci*` adapters WHILE `BMP-BT-REG-ON=1` (powered ON)
@@ -200,8 +358,8 @@ fn safe_detach_hci_while_powered() -> Result<(), String> {
     let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
     if hs >= 0 {
         for name in &uart_hcis {
-            if let Some(idx) = name.strip_prefix("hci").and_then(|s| s.parse::<libc::c_int>().ok()) {
-                let _ = unsafe { libc::ioctl(hs, HCIDEVDOWN, idx) };
+            if let Some(idx) = hci_index(name) {
+                let _ = unsafe { libc::ioctl(hs, HCIDEVDOWN, idx as libc::c_ulong) };
             }
         }
         unsafe { libc::close(hs) };
@@ -209,8 +367,14 @@ fn safe_detach_hci_while_powered() -> Result<(), String> {
     std::thread::sleep(Duration::from_millis(250));
     let _ = run_sv(&["force-stop", "btattach"]);
 
-    for _ in 0..24 {
-        if list_uart_hci_adapters().is_empty() {
+    for step in 0..24 {
+        let remaining = list_uart_hci_adapters();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        // On ACPI serdev QCA6595 controllers where `hci0` stays registered while DOWN,
+        // accept clean shutdown once `btattach` has exited and every UART hci* is confirmed DOWN.
+        if step >= 3 && !is_proc_running("btattach") && all_uart_hcis_down(&remaining) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -219,44 +383,156 @@ fn safe_detach_hci_while_powered() -> Result<(), String> {
     Err("检测到车机内核蓝牙驱动 (hci0) 处于上次切栈残留挂起状态：请长按方向盘两个滚轮约 10 秒重启一次车机屏幕，重启后即可一键正常开启零外设无线 CarPlay".to_owned())
 }
 
-fn stage_and_bind_bt_power_mcu() {
-    if !Path::new("/usr/bin/bt-power-mcu").exists() || is_mountpoint("/usr/bin/bt-power-mcu") {
+pub(crate) fn patch_bt_power_script(orig: &str, is_tcu: bool) -> Option<String> {
+    let off_needle = if is_tcu {
+        "bttcuctl \"$STOP_REQ\""
+    } else if orig.contains("gpio BMP-BT-REG-ON 0;") {
+        "gpio BMP-BT-REG-ON 0;"
+    } else {
+        "gpio BMP-BT-REG-ON 0"
+    };
+
+    // Match `off_needle` only on a non-comment, standalone command line (not inside `#` comments or `&&`/`||` chains)
+    let mut matched_off_line = false;
+    let mut out = String::with_capacity(orig.len() + 768);
+    let pre_off_guard = format!(
+        concat!(
+            "    if [ -f /run/appstore/bt-type-bluez ] || [ -d /sys/class/bluetooth/hci0 ]; then\n",
+            "        if [ -x {bin} ]; then\n",
+            "            {bin} --bt-pre-off \"${{_PB_BT_ACT:-off}}\" >/dev/null 2>&1 || true;\n",
+            "        else\n",
+            "            /sbin/sv force-stop qtcar-bluetooth btd obexd dbus-session-btd btd-helper bluetoothd btattach >/dev/null 2>&1 || true;\n",
+            "            rm -f /var/run/btd/bt-front 2>/dev/null || true;\n",
+            "        fi;\n",
+            "    fi;\n"
+        ),
+        bin = CARPLAY_RUN_BIN
+    );
+
+    for line in orig.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if !matched_off_line
+            && !trimmed.starts_with('#')
+            && trimmed.starts_with(off_needle)
+            && !trimmed.contains("&&")
+            && !trimmed.contains("||")
+        {
+            out.push_str(&pre_off_guard);
+            matched_off_line = true;
+        }
+        out.push_str(line);
+    }
+    if !matched_off_line {
+        return None;
+    }
+
+    // Capture `$1` near top of script so power_off() knows whether it was triggered by `sleep` vs `off`/`cycle`.
+    if !out.contains("_PB_BT_ACT=") {
+        if let Some(pos) = out.find(". /usr/local/bin/bt-common") {
+            let line_end = out[pos..].find('\n').map(|o| pos + o + 1).unwrap_or(out.len());
+            out.insert_str(line_end, "_PB_BT_ACT=\"${1:-off}\"\n");
+        } else if let Some(first_nl) = out.find('\n') {
+            out.insert_str(first_nl + 1, "_PB_BT_ACT=\"${1:-off}\"\n");
+        }
+    }
+
+    // Patch `power_wake()` so S3 resume powers on QCA/TCU (only if `power_wake` does not already call `power_on`)
+    // and lets QCA6595 finish TLV firmware download + `bluetoothd` + `Adapter1.Powered=true` before `btd`/`qtcar-bluetooth`.
+    if let Some(wake_pos) = out.find("power_wake") {
+        let tail = &out[wake_pos..];
+        let body_end = tail.find('\n').and_then(|nl| tail[nl..].find('}').map(|c| nl + c)).unwrap_or(tail.len());
+        let wake_body = &tail[..body_end];
+        if let Some(rel_sv) = wake_body.find("sv up qtcar-bluetooth") {
+            let already_calls_power_on = wake_body[..rel_sv].contains("power_on");
+            let abs_sv = wake_pos + rel_sv;
+            let power_on_step = if already_calls_power_on {
+                ""
+            } else {
+                "        rm -f /var/run/btd/bt-front 2>/dev/null || true;\n        power_on;\n"
+            };
+            let wake_replacement = format!(
+                concat!(
+                    "if [ -f /run/appstore/bt-type-bluez ] && [ -x {bin} ]; then\n",
+                    "{power_on_step}",
+                    "        {bin} --bt-post-wake >/dev/null 2>&1 || sv up qtcar-bluetooth;\n",
+                    "    else\n",
+                    "        sv up qtcar-bluetooth;\n",
+                    "    fi"
+                ),
+                bin = CARPLAY_RUN_BIN,
+                power_on_step = power_on_step
+            );
+            out.replace_range(abs_sv..abs_sv + "sv up qtcar-bluetooth".len(), &wake_replacement);
+        }
+    }
+
+    Some(out)
+}
+
+fn stage_and_bind_one_bt_power(target: &str, stage_path: &str, is_tcu: bool) {
+    if !Path::new(target).exists() {
         return;
     }
-    let Ok(orig) = fs::read_to_string("/usr/bin/bt-power-mcu") else {
+    // Upgrade any legacy v1.0.16 bind mount that lacks our `--bt-post-wake` hook
+    if is_mountpoint(target) {
+        let already_v117 = fs::read_to_string(target)
+            .map(|s| s.contains("--bt-pre-off") && s.contains("--bt-post-wake"))
+            .unwrap_or(false);
+        if already_v117 {
+            return;
+        }
+        let _ = run_cmd_quiet("/bin/umount", &["-l", target]);
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let Ok(orig) = fs::read_to_string(target) else {
         return;
     };
-    let needle = "gpio BMP-BT-REG-ON 0;";
-    if !orig.contains(needle) {
+    let Some(patched) = patch_bt_power_script(&orig, is_tcu) else {
         return;
-    }
-    let guard = concat!(
-        "if is_bluez_bt && [ -d /sys/class/bluetooth/hci0 ]; then\n",
-        "        /sbin/sv force-stop bluetoothd >/dev/null 2>&1 || true;\n",
-        "        /sbin/sv force-stop btattach >/dev/null 2>&1 || true;\n",
-        "        _w=0;\n",
-        "        while [ \"$_w\" -lt 25 ] && [ -d /sys/class/bluetooth/hci0 ]; do\n",
-        "            sleep 0.2;\n",
-        "            _w=$((_w + 1));\n",
-        "        done;\n",
-        "    fi;\n",
-        "    gpio BMP-BT-REG-ON 0;"
-    );
-    let patched = orig.replacen(needle, guard, 1);
+    };
     let _ = fs::create_dir_all("/run/appstore");
-    if fs::write(BT_POWER_STAGE_PATH, patched).is_ok()
-        && fs::set_permissions(BT_POWER_STAGE_PATH, fs::Permissions::from_mode(0o755)).is_ok()
+    if fs::write(stage_path, patched).is_ok()
+        && fs::set_permissions(stage_path, fs::Permissions::from_mode(0o755)).is_ok()
     {
-        let _ = run_cmd_quiet("/bin/mount", &["--bind", BT_POWER_STAGE_PATH, "/usr/bin/bt-power-mcu"])
-            || run_cmd_quiet("mount", &["--bind", BT_POWER_STAGE_PATH, "/usr/bin/bt-power-mcu"]);
+        let _ = run_cmd_quiet("/bin/mount", &["--bind", stage_path, target])
+            || run_cmd_quiet("mount", &["--bind", stage_path, target]);
     }
 }
 
+fn stage_and_bind_bt_power_scripts() {
+    stage_and_bind_one_bt_power("/usr/bin/bt-power-mcu", BT_POWER_MCU_STAGE_PATH, false);
+    stage_and_bind_one_bt_power("/usr/bin/bt-power-tcu", BT_POWER_TCU_STAGE_PATH, true);
+}
+
+/// Checks whether the vehicle firmware's `/etc/sv/btd/run` (and `/usr/local/bin/bt-common`)
+/// understands `bluez-*` subtype tokens (`bluez-qca`, `bluez-tcu`, `bluez-bcm`).
+/// On 2025.x firmwares where `/etc/sv/btd/run` only handles exact `bluez)`, overriding `bt-type`
+/// to `bluez-qca` would fall into `*) -> btd stack-lgit` and break car Bluetooth.
+fn firmware_supports_bluez_subtypes() -> bool {
+    if Path::new("/etc/sv/btd/run").exists() {
+        return fs::read_to_string("/etc/sv/btd/run")
+            .map(|txt| txt.contains("bluez-") || txt.contains("bluez*"))
+            .unwrap_or(false);
+    }
+    fs::read_to_string("/usr/local/bin/bt-common")
+        .map(|txt| txt.contains("bluez-") || txt.contains("bluez*"))
+        .unwrap_or(false)
+}
+
 fn is_native_bluez_supported(tesla_bt_type: &str) -> bool {
-    tesla_bt_type.starts_with("bluez-")
-        || tesla_bt_type == "qca"
+    if tesla_bt_type.starts_with("bluez-") {
+        return true;
+    }
+    if tesla_bt_type == "bluez" {
+        return !list_uart_hci_adapters().is_empty();
+    }
+    if tesla_bt_type == "qca"
         || tesla_bt_type == "qca-tcu"
         || Path::new("/sys/bus/platform/devices/BTQC6595:00").exists()
+    {
+        return firmware_supports_bluez_subtypes();
+    }
+    false
 }
 
 pub fn is_native_front_bluez() -> bool {
@@ -264,7 +540,11 @@ pub fn is_native_front_bluez() -> bool {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().starts_with("bluez-"))
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let t = s.trim();
+            t == "bluez" || t.starts_with("bluez-")
+        })
         .unwrap_or(false)
 }
 
@@ -281,6 +561,7 @@ fn read_bluez_adapter_alias_sync() -> Option<String> {
         .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
         .args([
             "--system",
+            "--reply-timeout=2000",
             "--dest=org.bluez",
             "--type=method_call",
             "--print-reply",
@@ -309,14 +590,13 @@ fn read_bluez_adapter_alias_sync() -> Option<String> {
     None
 }
 
-fn has_bluez_adapter_sync() -> bool {
-    let Some(sock) = system_dbus_socket_path() else {
-        return false;
-    };
-    Command::new("/usr/bin/dbus-send")
+fn first_bluez_adapter_path_sync() -> Option<String> {
+    let sock = system_dbus_socket_path()?;
+    let out = Command::new("/usr/bin/dbus-send")
         .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
         .args([
             "--system",
+            "--reply-timeout=2000",
             "--dest=org.bluez",
             "--type=method_call",
             "--print-reply",
@@ -324,10 +604,128 @@ fn has_bluez_adapter_sync() -> bool {
             "org.freedesktop.DBus.ObjectManager.GetManagedObjects",
         ])
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("org.bluez.Adapter1"))
-        .unwrap_or(false)
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    if !txt.contains("org.bluez.Adapter1") {
+        return None;
+    }
+    if let Some(front) = front_adapter() {
+        if txt.contains(&format!("\"{front}\"")) {
+            return Some(front);
+        }
+    }
+    for line in txt.lines() {
+        if let Some(idx) = line.find("object path \"/org/bluez/hci") {
+            let rest = &line[idx + 13..];
+            if let Some(end) = rest.find('"') {
+                let candidate = &rest[..end];
+                if !candidate.contains("/dev_") {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+    }
+    front_adapter().or_else(|| Some("/org/bluez/hci0".to_owned()))
+}
+
+fn has_bluez_adapter_sync() -> bool {
+    first_bluez_adapter_path_sync().is_some()
+}
+
+/// Checks whether a BlueZ `org.bluez.Adapter1` is exported on system D-Bus and whether `Powered == true`.
+pub fn check_bluez_adapter_powered_sync() -> (bool, bool) {
+    let Some(sock) = system_dbus_socket_path() else {
+        return (false, false);
+    };
+    let Some(adapter_path) = first_bluez_adapter_path_sync() else {
+        return (false, false);
+    };
+    let Ok(out) = Command::new("/usr/bin/dbus-send")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
+        .args([
+            "--system",
+            "--reply-timeout=2000",
+            "--dest=org.bluez",
+            "--type=method_call",
+            "--print-reply",
+            &adapter_path,
+            "org.freedesktop.DBus.Properties.Get",
+            "string:org.bluez.Adapter1",
+            "string:Powered",
+        ])
+        .output()
+    else {
+        return (true, false);
+    };
+    if !out.status.success() {
+        return (true, false);
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    (true, txt.contains("boolean true"))
+}
+
+/// Ensures the active BlueZ adapter is powered ON (`HCIDEVUP` + D-Bus `Powered=true` + `Pairable=true`).
+pub fn ensure_bluez_adapter_powered_sync() -> bool {
+    let (has_adapter, powered) = check_bluez_adapter_powered_sync();
+    if !has_adapter {
+        return false;
+    }
+    if powered {
+        return true;
+    }
+    let Some(sock) = system_dbus_socket_path() else {
+        return false;
+    };
+    let Some(adapter_path) = first_bluez_adapter_path_sync() else {
+        return false;
+    };
+    if let Some(hci_name) = adapter_path.rsplit('/').next() {
+        if let Some(idx) = hci_index(hci_name) {
+            hci_dev_set_up(idx, true);
+        }
+    }
+    for prop in ["Powered", "Pairable"] {
+        let _ = Command::new("/usr/bin/dbus-send")
+            .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
+            .args([
+                "--system",
+                "--reply-timeout=2000",
+                "--dest=org.bluez",
+                "--type=method_call",
+                "--print-reply",
+                &adapter_path,
+                "org.freedesktop.DBus.Properties.Set",
+                "string:org.bluez.Adapter1",
+                &format!("string:{prop}"),
+                "variant:boolean:true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        let (_, now_powered) = check_bluez_adapter_powered_sync();
+        if now_powered {
+            return true;
+        }
+    }
+    false
+}
+
+/// Starts all companion BlueZ runit services that `cli_bt_pre_off` / `safe_detach_hci_while_powered`
+/// stopped so PBAP contacts sync (`obexd`), `btd-helper`, and `dbus-session-btd` never stay down.
+fn restore_bluez_companion_services() {
+    for svc in ["btd-helper", "dbus-session-btd", "obexd"] {
+        if Path::new(&format!("/etc/sv/{svc}")).exists() {
+            let _ = run_sv(&["up", svc]);
+        }
+    }
 }
 
 fn run_cmd_quiet(bin: &str, args: &[&str]) -> bool {
@@ -392,8 +790,14 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
         .and_then(read_connman_wifi_credentials)
         .is_some_and(|(pw, _)| !pw.is_empty());
     let bluez_dbus_ready = check_bluez_dbus_sync();
+    let (_, bluez_adapter_powered) = if bluez_dbus_ready {
+        check_bluez_adapter_powered_sync()
+    } else {
+        (false, false)
+    };
     let native_bluez_supported = is_native_bluez_supported(&tesla_bt_type);
-    let native_bluez_active = tesla_bt_type.starts_with("bluez-") && !hci_adapters.is_empty();
+    let native_bluez_active = (tesla_bt_type == "bluez" || tesla_bt_type.starts_with("bluez-"))
+        && !hci_adapters.is_empty();
     let native_bluez_overridden = is_bt_type_bind_mounted();
     let switching = is_native_bt_switching();
     let adapter_alias = if bluez_dbus_ready && !hci_adapters.is_empty() {
@@ -454,6 +858,7 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
         tesla_bt_type,
         oem_btd_running,
         bluez_dbus_ready,
+        bluez_adapter_powered,
         native_bluez_supported,
         native_bluez_active,
         native_bluez_overridden,
@@ -473,7 +878,7 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
 
 fn rollback_native_bluez_inner() -> Result<(), String> {
     let detach_res = safe_detach_hci_while_powered();
-    for target in ["/usr/bin/bt-power-mcu", "/usr/bin/bt-type"] {
+    for target in ["/usr/bin/bt-power-mcu", "/usr/bin/bt-power-tcu", "/usr/bin/bt-type"] {
         for _ in 0..5 {
             if !is_mountpoint(target) {
                 break;
@@ -484,31 +889,17 @@ fn rollback_native_bluez_inner() -> Result<(), String> {
     }
     let _ = fs::remove_file("/var/run/btd/bt-front");
     let _ = fs::remove_file(BT_TYPE_STAGE_PATH);
-    let _ = fs::remove_file(BT_POWER_STAGE_PATH);
+    let _ = fs::remove_file(BT_POWER_MCU_STAGE_PATH);
+    let _ = fs::remove_file(BT_POWER_TCU_STAGE_PATH);
+    let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
     if detach_res.is_ok() {
-        let _ = run_cmd_quiet("/usr/bin/bt-power", &["cycle"]);
+        let _ = run_bt_power_with_retry("cycle", Duration::from_secs(12));
         let _ = run_sv(&["start", "qtcar-bluetooth"]);
     }
     detach_res
 }
 
-/// Switches Tesla's front Bluetooth backend between OEM Synergy (`qca` / `qca-tcu`)
-/// and Tesla's built-in BlueZ stack (`bluez-qca` / `bluez-tcu`) via a RAM-only
-/// `mount --bind` over `/usr/bin/bt-type`. Zero rootfs disk writes; 100% reversible
-/// at runtime or automatically on reboot.
-pub fn set_native_bluez_mode(enable: bool) -> Result<String, String> {
-    let _guard = NATIVE_BT_SWITCH_LOCK.lock();
-    let _switching = SwitchingGuard::enter();
-
-    if !enable {
-        rollback_native_bluez_inner()?;
-        std::thread::sleep(Duration::from_secs(2));
-        if is_bt_type_bind_mounted() {
-            return Err("卸载 /usr/bin/bt-type 内存挂载失败，重启车机即可完全还原".to_owned());
-        }
-        return Ok("已恢复特斯拉原厂蓝牙栈（电话钥匙与原车配对库已还原）".to_owned());
-    }
-
+fn bring_up_native_bluez_locked(force_cycle: bool) -> Result<String, String> {
     let pre = probe_tesla_wireless();
     if !pre.native_bluez_supported {
         return Err(format!(
@@ -516,8 +907,13 @@ pub fn set_native_bluez_mode(enable: bool) -> Result<String, String> {
             pre.tesla_bt_type
         ));
     }
-    if pre.native_bluez_active && pre.bluez_dbus_ready && has_bluez_adapter_sync() {
-        stage_and_bind_bt_power_mcu();
+    if !force_cycle
+        && pre.native_bluez_active
+        && pre.bluez_dbus_ready
+        && has_bluez_adapter_sync()
+        && ensure_bluez_adapter_powered_sync()
+    {
+        stage_and_bind_bt_power_scripts();
         let alias = pre
             .adapter_alias
             .map(|a| format!("（蓝牙名「{a}」）"))
@@ -528,44 +924,59 @@ pub fn set_native_bluez_mode(enable: bool) -> Result<String, String> {
         ));
     }
 
-    // Safely detach any existing UART hci0 while powered ON before power-cycling QCA6595.
+    // Never bind-mount `bluez-qca`/`bluez-bcm` over `/usr/bin/bt-type` on firmwares whose
+    // `/etc/sv/btd/run` only understands exact `bluez)` (2025.x stock BlueZ cars) — doing so
+    // would send `btd` into `*) -> btd stack-lgit`!
+    let stock_already_bluez = pre.tesla_bt_type == "bluez" && !is_bt_type_bind_mounted();
+    let need_bt_type_override = !stock_already_bluez && firmware_supports_bluez_subtypes();
+    if !stock_already_bluez && !need_bt_type_override {
+        return Err(format!(
+            "当前固件 ({}) 不支持内置 BlueZ 覆写，跳过切栈以保护原车蓝牙",
+            pre.tesla_bt_type
+        ));
+    }
+
+    // Safely detach any existing UART hci0 while powered ON before power-cycling QCA6595/TCU.
     safe_detach_hci_while_powered()?;
 
-    let _ = fs::create_dir_all("/run/appstore");
-    let script = concat!(
-        "#!/bin/sh\n",
-        "if [ -f /usr/bin/is-tcu-available ] && is-tcu-available; then\n",
-        "    MODEM_TYPE=$(modem-type)\n",
-        "    case \"$MODEM_TYPE\" in\n",
-        "        tcu) echo bluez-tcu ;;\n",
-        "        *)   echo qca-\"$MODEM_TYPE\" ;;\n",
-        "    esac\n",
-        "else\n",
-        "    if [ -d /sys/bus/platform/devices/BTQC6595:00 ]; then\n",
-        "        echo bluez-qca\n",
-        "    else\n",
-        "        echo bluez-bcm\n",
-        "    fi\n",
-        "fi\n"
-    );
-    fs::write(BT_TYPE_STAGE_PATH, script)
-        .map_err(|e| format!("写入内存蓝牙切换脚本失败: {e}"))?;
-    fs::set_permissions(BT_TYPE_STAGE_PATH, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("设置脚本执行权限失败: {e}"))?;
-
     let _ = fs::remove_file("/var/run/btd/bt-front");
+    let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
 
-    if !is_bt_type_bind_mounted() {
-        let mounted = run_cmd_quiet("/bin/mount", &["--bind", BT_TYPE_STAGE_PATH, "/usr/bin/bt-type"])
-            || run_cmd_quiet("mount", &["--bind", BT_TYPE_STAGE_PATH, "/usr/bin/bt-type"]);
-        if !mounted {
-            let _ = rollback_native_bluez_inner();
-            return Err("内存挂载 /usr/bin/bt-type 失败（已恢复原厂蓝牙栈）".to_owned());
+    if need_bt_type_override {
+        let _ = fs::create_dir_all("/run/appstore");
+        let script = concat!(
+            "#!/bin/sh\n",
+            "if [ -f /usr/bin/is-tcu-available ] && is-tcu-available; then\n",
+            "    MODEM_TYPE=$(modem-type)\n",
+            "    case \"$MODEM_TYPE\" in\n",
+            "        tcu) echo bluez-tcu ;;\n",
+            "        *)   echo qca-\"$MODEM_TYPE\" ;;\n",
+            "    esac\n",
+            "else\n",
+            "    if [ -d /sys/bus/platform/devices/BTQC6595:00 ]; then\n",
+            "        echo bluez-qca\n",
+            "    else\n",
+            "        echo bluez-bcm\n",
+            "    fi\n",
+            "fi\n"
+        );
+        fs::write(BT_TYPE_STAGE_PATH, script)
+            .map_err(|e| format!("写入内存蓝牙切换脚本失败: {e}"))?;
+        fs::set_permissions(BT_TYPE_STAGE_PATH, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("设置脚本执行权限失败: {e}"))?;
+
+        if !is_bt_type_bind_mounted() {
+            let mounted = run_cmd_quiet("/bin/mount", &["--bind", BT_TYPE_STAGE_PATH, "/usr/bin/bt-type"])
+                || run_cmd_quiet("mount", &["--bind", BT_TYPE_STAGE_PATH, "/usr/bin/bt-type"]);
+            if !mounted {
+                let _ = rollback_native_bluez_inner();
+                return Err("内存挂载 /usr/bin/bt-type 失败（已恢复原厂蓝牙栈）".to_owned());
+            }
         }
+        stage_and_bind_bt_power_scripts();
     }
-    stage_and_bind_bt_power_mcu();
 
-    let _ = run_cmd_quiet("/usr/bin/bt-power", &["cycle"]);
+    let _ = run_bt_power_with_retry("cycle", Duration::from_secs(12));
 
     let mut found_hci: Option<String> = None;
     for step in 0..60 {
@@ -598,8 +1009,6 @@ pub fn set_native_bluez_mode(enable: bool) -> Result<String, String> {
     std::thread::sleep(Duration::from_millis(2200));
 
     let _ = run_sv(&["start", "bluetoothd"]);
-    let _ = run_sv(&["start", "qtcar-bluetooth"]);
-    let _ = run_sv(&["up", "btd"]);
 
     let mut adapter_ready = false;
     for _ in 0..48 {
@@ -615,6 +1024,11 @@ pub fn set_native_bluez_mode(enable: bool) -> Result<String, String> {
         return Err("BlueZ D-Bus 适配器启动超时（已自动回滚恢复原厂蓝牙）".to_owned());
     }
 
+    let _ = ensure_bluez_adapter_powered_sync();
+    restore_bluez_companion_services();
+    let _ = run_sv(&["up", "btd"]);
+    let _ = run_sv(&["start", "qtcar-bluetooth"]);
+
     let post = probe_tesla_wireless();
     let alias_note = post
         .adapter_alias
@@ -625,6 +1039,173 @@ pub fn set_native_bluez_mode(enable: bool) -> Result<String, String> {
         "已开启原车蓝牙零外设无线模式 ({} / {hci_name}{alias_note})，请在特斯拉原厂蓝牙菜单配对并连接 iPhone",
         post.tesla_bt_type
     ))
+}
+
+/// Switches Tesla's front Bluetooth backend between OEM Synergy (`qca` / `qca-tcu`)
+/// and Tesla's built-in BlueZ stack (`bluez-qca` / `bluez-tcu`) via a RAM-only
+/// `mount --bind` over `/usr/bin/bt-type`. Zero rootfs disk writes; 100% reversible
+/// at runtime or automatically on reboot.
+pub fn set_native_bluez_mode(enable: bool) -> Result<String, String> {
+    let _guard = NATIVE_BT_SWITCH_LOCK.lock();
+    let _switching = SwitchingGuard::enter();
+
+    if !enable {
+        rollback_native_bluez_inner()?;
+        std::thread::sleep(Duration::from_secs(2));
+        if is_bt_type_bind_mounted() {
+            return Err("卸载 /usr/bin/bt-type 内存挂载失败，重启车机即可完全还原".to_owned());
+        }
+        return Ok("已恢复特斯拉原厂蓝牙栈（电话钥匙与原车配对库已还原）".to_owned());
+    }
+
+    bring_up_native_bluez_locked(false)
+}
+
+/// Post-S3 Bluetooth self-heal: verifies BlueZ D-Bus + Adapter1 Powered + OEM `btd`/`qtcar-bluetooth`.
+/// Waits for any in-flight `40-bluetooth resume` (`bt-power wake`) to finish first, and if the adapter
+/// is still missing or unpowered (even if stale sysfs `hci0` exists), runs a clean recovery cycle.
+pub fn heal_native_bluez_after_s3() -> Result<String, String> {
+    let _guard = NATIVE_BT_SWITCH_LOCK.lock();
+    let _switching = SwitchingGuard::enter();
+    wait_bt_power_unlocked(Duration::from_secs(20));
+
+    let probe = probe_tesla_wireless();
+    if !probe.native_bluez_supported {
+        return Ok("当前车机未启用内置 BlueZ 覆写，跳过 S3 蓝牙自愈".to_owned());
+    }
+    if firmware_supports_bluez_subtypes() && is_bt_type_bind_mounted() {
+        stage_and_bind_bt_power_scripts();
+    }
+    if probe.native_bluez_active
+        && probe.bluez_dbus_ready
+        && ensure_bluez_adapter_powered_sync()
+    {
+        restore_bluez_companion_services();
+        let _ = run_sv(&["up", "btd"]);
+        let _ = run_sv(&["start", "qtcar-bluetooth"]);
+        return Ok(format!(
+            "S3 休眠唤醒后原车蓝牙 ({}) 状态正常并已确认上电",
+            probe.tesla_bt_type
+        ));
+    }
+
+    bring_up_native_bluez_locked(true)
+}
+
+/// Synchronous CLI hook called by patched `/usr/bin/bt-power-mcu` & `/usr/bin/bt-power-tcu`
+/// right before cutting chip power (`BMP-BT-REG-ON 0` or `bttcuctl STOP_REQ`).
+/// Runs while `/usr/bin/bt-power` holds `flock 200`, so MUST NEVER invoke `/usr/bin/bt-power`.
+pub fn cli_bt_pre_off(reason: &str) -> i32 {
+    if reason == "sleep" {
+        let _ = fs::create_dir_all("/run/appstore");
+        let mono = clock_monotonic_secs();
+        let _ = fs::write(BT_S3_SUSPENDED_FLAG, format!("mono={mono}\n"));
+    }
+    let _ = run_sv(&[
+        "force-stop",
+        "qtcar-bluetooth",
+        "btd",
+        "obexd",
+        "dbus-session-btd",
+        "btd-helper",
+        "bluetoothd",
+    ]);
+
+    let uart_hcis = list_uart_hci_adapters();
+    if !uart_hcis.is_empty() {
+        let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
+        if hs >= 0 {
+            for name in &uart_hcis {
+                if let Some(idx) = hci_index(name) {
+                    let _ = unsafe { libc::ioctl(hs, HCIDEVDOWN, idx as libc::c_ulong) };
+                }
+            }
+            unsafe { libc::close(hs) };
+        }
+        std::thread::sleep(Duration::from_millis(180));
+    }
+    let _ = run_sv(&["force-stop", "btattach"]);
+
+    for step in 0..12 {
+        let remaining = list_uart_hci_adapters();
+        if remaining.is_empty() {
+            break;
+        }
+        if step >= 2 && !is_proc_running("btattach") && all_uart_hcis_down(&remaining) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = fs::remove_file("/var/run/btd/bt-front");
+    0
+}
+
+/// Synchronous CLI hook called by patched `power_wake()` right after native `power_on` completes.
+/// Bounded to <= 14s total wall time so `/var/run/bt-power` `flock 200` can never hang.
+pub fn cli_bt_post_wake() -> i32 {
+    let hard_deadline = Instant::now() + Duration::from_secs(14);
+    let mut found_hci: Option<String> = None;
+    let hci_deadline = Instant::now() + Duration::from_secs(7);
+    let mut step = 0u32;
+    while Instant::now() < hci_deadline && Instant::now() < hard_deadline {
+        let list = list_uart_hci_adapters();
+        if let Some(first) = list.into_iter().next() {
+            found_hci = Some(first.clone());
+            let front_ok = fs::read_to_string("/var/run/btd/bt-front")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if front_ok {
+                break;
+            }
+            if step >= 8 {
+                let _ = fs::create_dir_all("/var/run/btd");
+                let _ = fs::write("/var/run/btd/bt-front", format!("{first}\n"));
+                let _ = run_cmd_quiet("/bin/chown", &["bt:bt", "/var/run/btd/bt-front"]);
+                break;
+            }
+        }
+        step += 1;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    if found_hci.is_some() && Instant::now() < hard_deadline {
+        std::thread::sleep(Duration::from_millis(2200));
+        let _ = run_sv(&["start", "bluetoothd"]);
+        while Instant::now() < hard_deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            if check_bluez_dbus_sync() && has_bluez_adapter_sync() {
+                break;
+            }
+        }
+        if Instant::now() < hard_deadline {
+            let _ = ensure_bluez_adapter_powered_sync();
+        }
+    }
+
+    restore_bluez_companion_services();
+    let _ = run_sv(&["up", "btd"]);
+    let _ = run_sv(&["up", "qtcar-bluetooth"]);
+    let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
+    let _ = fs::create_dir_all("/run/appstore/services/carplay.native");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = fs::write(BT_WOKE_MARKER, format!("{now}\n"));
+    0
+}
+
+/// Synchronous CLI hook for `helper.sh on-uninstall|disable` to cleanly restore stock OEM Bluetooth.
+pub fn cli_bt_rollback() -> i32 {
+    if is_bt_type_bind_mounted()
+        || is_mountpoint("/usr/bin/bt-power-mcu")
+        || is_mountpoint("/usr/bin/bt-power-tcu")
+    {
+        let _ = rollback_native_bluez_inner();
+    } else {
+        let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
+    }
+    0
 }
 
 fn read_usb_sys_attr(dir: &Path, name: &str) -> String {
@@ -820,7 +1401,7 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
             match pkt[0] {
                 0xff => {
                     if pkt.len() >= 4 {
-                        let idx = u16::from_le_bytes([pkt[2], pkt[3]]) as libc::c_int;
+                        let idx = u16::from_le_bytes([pkt[2], pkt[3]]) as libc::c_ulong;
                         let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
                         if hs >= 0 {
                             let _ = unsafe { libc::ioctl(hs, HCIDEVUP, idx) };
@@ -901,11 +1482,12 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
     ))
 }
 
+/// Detects ONLY a real Wi-Fi station interface (`wlan*` / `wl*`) with a non-link-local IPv4.
+/// Deliberately NEVER falls back to Tesla's internal Gateway `eth0` or LTE `eth0.2` NICs!
 pub fn detect_wlan_interface() -> (Option<String>, Option<String>) {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return (None, None);
     };
-    let mut fallback: Option<(String, String)> = None;
     for iface in ifaces {
         if iface.is_loopback() {
             continue;
@@ -917,14 +1499,8 @@ pub fn detect_wlan_interface() -> (Option<String>, Option<String>) {
         if iface.name.starts_with("wlan") || iface.name.starts_with("wl") {
             return (Some(iface.name), Some(v4.to_string()));
         }
-        if fallback.is_none() && !iface.name.starts_with("zt") && !iface.name.starts_with("tailscale") {
-            fallback = Some((iface.name, v4.to_string()));
-        }
     }
-    match fallback {
-        Some((n, ip)) => (Some(n), Some(ip)),
-        None => (None, None),
-    }
+    (None, None)
 }
 
 fn detect_wlan_ssid(iface: &str) -> Option<String> {
@@ -957,12 +1533,23 @@ pub fn read_connman_wifi_credentials(ssid: &str) -> Option<(String, cars_iap2::I
     }
     let ssid_hex = hex::encode(ssid_trimmed.as_bytes());
     let rd = fs::read_dir("/var/lib/connman").ok()?;
-    for entry in rd.flatten() {
-        let dir_name = entry.file_name().to_string_lossy().to_string();
-        if !dir_name.starts_with("wifi_") {
-            continue;
-        }
-        let settings_path = entry.path().join("settings");
+    let mut entries: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("wifi_"))
+        })
+        .collect();
+    entries.sort();
+    let mut fallback_open: Option<(String, cars_iap2::Iap2WirelessSecurity)> = None;
+    for entry_path in entries {
+        let dir_name = entry_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let settings_path = entry_path.join("settings");
         let Ok(raw) = fs::read_to_string(&settings_path) else {
             continue;
         };
@@ -1003,37 +1590,44 @@ pub fn read_connman_wifi_credentials(ssid: &str) -> Option<(String, cars_iap2::I
         };
 
         for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            let line_no_cr = line.trim_end_matches(['\r', '\n']);
+            let trimmed_start = line_no_cr.trim_start();
+            if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
                 continue;
             }
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed_start.starts_with('[') && trimmed_start.trim_end().ends_with(']') {
                 if let Some(found) = finalize(&section_name, matched, &passphrase, &security_str) {
-                    return Some(found);
+                    if !found.0.is_empty() {
+                        return Some(found);
+                    }
+                    fallback_open = Some(found);
                 }
-                section_name = trimmed[1..trimmed.len() - 1].to_owned();
+                let hdr = trimmed_start.trim_end();
+                section_name = hdr[1..hdr.len() - 1].to_owned();
                 matched = false;
                 passphrase = None;
                 security_str = None;
                 continue;
             }
-            if let Some((k, v)) = trimmed.split_once('=') {
+            if let Some((k, v)) = line_no_cr.split_once('=') {
                 let key = k.trim();
-                let val = v.trim_end_matches(['\r', '\n']);
                 match key {
-                    "Name" if val == ssid_trimmed => matched = true,
-                    "SSID" if val.trim().eq_ignore_ascii_case(&ssid_hex) => matched = true,
-                    "Passphrase" => passphrase = Some(val.to_owned()),
-                    "Security" => security_str = Some(val.to_owned()),
+                    "Name" if v.trim() == ssid_trimmed => matched = true,
+                    "SSID" if v.trim().eq_ignore_ascii_case(&ssid_hex) => matched = true,
+                    "Passphrase" => passphrase = Some(v.to_owned()),
+                    "Security" => security_str = Some(v.trim().to_owned()),
                     _ => {}
                 }
             }
         }
         if let Some(found) = finalize(&section_name, matched, &passphrase, &security_str) {
-            return Some(found);
+            if !found.0.is_empty() {
+                return Some(found);
+            }
+            fallback_open = Some(found);
         }
     }
-    None
+    fallback_open
 }
 
 fn check_bluez_dbus_sync() -> bool {
@@ -1044,6 +1638,7 @@ fn check_bluez_dbus_sync() -> bool {
         .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
         .args([
             "--system",
+            "--reply-timeout=2000",
             "--dest=org.bluez",
             "--type=method_call",
             "--print-reply",

@@ -39,6 +39,28 @@ case "$ACT" in
     killall -TERM carplay-d 2>/dev/null || true
     sleep 0.2
     killall -KILL carplay-d 2>/dev/null || true
+    /usr/sbin/iw dev ve-cp0 del 2>/dev/null || true
+    rm -f /run/appstore/bt-s3-suspended
+    if [ "$ACT" = "on-uninstall" ] || [ "$ACT" = "disable" ]; then
+        if [ -x /run/appstore/bin/carplay-d ]; then
+            /run/appstore/bin/carplay-d --bt-rollback 2>/dev/null || true
+        else
+            _had_bt_mount=0
+            for _t in /usr/bin/bt-power-mcu /usr/bin/bt-power-tcu /usr/bin/bt-type; do
+                for _i in 1 2 3 4 5; do
+                    grep -qs " $_t " /proc/mounts 2>/dev/null || break
+                    _had_bt_mount=1
+                    /bin/umount -l "$_t" 2>/dev/null || true
+                    sleep 0.1
+                done
+            done
+            rm -f /run/appstore/bt-type-bluez /run/appstore/bt-power-mcu-bluez /run/appstore/bt-power-tcu-bluez
+            if [ "$_had_bt_mount" = "1" ]; then
+                /usr/bin/bt-power cycle >/dev/null 2>&1 || true
+                /sbin/sv start qtcar-bluetooth >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
     rm -f /run/appstore/statusbar/carplay.native.json "$SVC_DIR/heartbeat.json"
     echo '{"ok":true,"action":"stopped"}'
     ;;
@@ -46,7 +68,7 @@ case "$ACT" in
     curl -fsS --max-time 4 -X POST -H 'Content-Type: application/json' -d '{"action":"restart"}' http://127.0.0.1:49530/api/control 2>/dev/null || true
     ;;
   diagnostic-ping)
-    echo "[helper] carplay.native v1.0.16 uid=$(id -u) host=$(hostname) time=$(date -Iseconds)"
+    echo "[helper] carplay.native v1.0.17 uid=$(id -u) host=$(hostname) time=$(date -Iseconds)"
     ;;
   *)
     echo '{"ok":false,"error":"unknown action"}'

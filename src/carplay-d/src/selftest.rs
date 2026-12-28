@@ -919,24 +919,195 @@ fn selftest_diag_redaction() -> Result<(), String> {
     Ok(())
 }
 
+fn selftest_shared_wifi_prefs() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("carplay-prefs-selftest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let pfile = dir.join("prefs.json");
+
+    // 1. Legacy v1.0.13 user who disabled car_softap_enabled for shared Wi-Fi must migrate to shared_wifi
+    std::fs::write(
+        &pfile,
+        r#"{"mode":"auto","car_softap_enabled":false,"wifi_ssid":"MyHotspot"}"#,
+    )
+    .map_err(|e| format!("write legacy prefs failed: {e}"))?;
+    let mut loaded = crate::CarPlayPrefs::load(&pfile);
+    if loaded.wireless_net_mode != "shared_wifi" || loaded.car_softap_enabled {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!(
+            "legacy shared_wifi migration failed: mode={} softap={}",
+            loaded.wireless_net_mode, loaded.car_softap_enabled
+        ));
+    }
+
+    // 2. Disabling wireless (mode=wired) must preserve wireless_net_mode == shared_wifi
+    loaded.mode = "wired".to_owned();
+    loaded.car_softap_enabled = false;
+    loaded.sanitize();
+    if loaded.wireless_net_mode != "shared_wifi" {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("wired toggle lost wireless_net_mode=shared_wifi".to_owned());
+    }
+
+    // 3. Re-enabling wireless (mode=auto) with shared_wifi must keep car_softap_enabled=false
+    loaded.mode = "auto".to_owned();
+    loaded.sanitize();
+    if loaded.wireless_net_mode != "shared_wifi" || loaded.car_softap_enabled {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!(
+            "re-enabling wireless clobbered shared_wifi: mode={} softap={}",
+            loaded.wireless_net_mode, loaded.car_softap_enabled
+        ));
+    }
+
+    // 4. Switching back to car_ap must re-enable car_softap_enabled and redacted_for_api must scrub passphrases
+    loaded.wireless_net_mode = "car_ap".to_owned();
+    loaded.wifi_passphrase = "MySharedWifiSecret".to_owned();
+    loaded.sanitize();
+    if !loaded.car_softap_enabled {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("switching to car_ap did not set car_softap_enabled=true".to_owned());
+    }
+    let pub_prefs = loaded.redacted_for_api();
+    if !pub_prefs.wifi_passphrase.is_empty() || !pub_prefs.car_softap_passphrase.is_empty() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("redacted_for_api leaked plaintext passphrase".to_owned());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn selftest_bt_power_script_patching() -> Result<(), String> {
+    let mcu_orig = concat!(
+        "#!/bin/sh\n",
+        ". /usr/local/bin/bt-common\n",
+        "# comment: gpio BMP-BT-REG-ON 0;\n",
+        "power_off () {\n",
+        "    gpio BMP-BT-REG-ON 0;\n",
+        "}\n",
+        "power_wake () {\n",
+        "    sv up qtcar-bluetooth\n",
+        "}\n"
+    );
+    let mcu_patched = crate::bt_tesla::patch_bt_power_script(mcu_orig, false)
+        .ok_or_else(|| "MCU bt-power-mcu patch returned None".to_owned())?;
+    if !mcu_patched.contains("_PB_BT_ACT=")
+        || !mcu_patched.contains("--bt-pre-off")
+        || !mcu_patched.contains("--bt-post-wake")
+        || !mcu_patched.contains("power_on;")
+        || mcu_patched.contains("if is_bluez_bt && [ -d /sys/class/bluetooth/hci0 ]")
+    {
+        return Err(format!("unexpected MCU patched script: {mcu_patched}"));
+    }
+    // Verify the `# comment:` line was NOT patched before `power_off`
+    let comment_idx = mcu_patched.find("# comment: gpio BMP-BT-REG-ON 0;").unwrap_or(usize::MAX);
+    let pre_off_idx = mcu_patched.find("--bt-pre-off").unwrap_or(0);
+    if pre_off_idx < comment_idx {
+        return Err("patch_bt_power_script matched a commented line".to_owned());
+    }
+
+    let tcu_orig = concat!(
+        "#!/bin/bash\n",
+        ". /usr/local/bin/bt-common\n",
+        "power_off () {\n",
+        "    bttcuctl \"$STOP_REQ\" | xxd -p | event_parser\n",
+        "}\n",
+        "power_wake () {\n",
+        "    power_on;\n",
+        "    sv up qtcar-bluetooth;\n",
+        "    $LOG \"sv up qtcar-bluetooth has returned\"\n",
+        "}\n"
+    );
+    let tcu_patched = crate::bt_tesla::patch_bt_power_script(tcu_orig, true)
+        .ok_or_else(|| "TCU bt-power-tcu patch returned None".to_owned())?;
+    if !tcu_patched.contains("_PB_BT_ACT=")
+        || !tcu_patched.contains("--bt-pre-off")
+        || !tcu_patched.contains("--bt-post-wake")
+        || tcu_patched.matches("power_on;").count() != 1
+    {
+        return Err(format!("unexpected TCU patched script: {tcu_patched}"));
+    }
+    Ok(())
+}
+
+fn selftest_s3_resume_detector() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("carplay-s3-selftest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let s3_path = dir.join("s3_resume");
+    let woke_path = dir.join("bt_woke");
+
+    let t0 = Instant::now();
+    let mut det = crate::S3ResumeDetector::new(s3_path.clone(), woke_path.clone(), 1_000);
+    if det.poll_with_gap_at(1_200, t0).is_some() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("small clock drift falsely triggered S3 resume".to_owned());
+    }
+    let Some(r1) = det.poll_with_gap_at(6_500, t0 + Duration::from_secs(1)) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("5.3s CLOCK_BOOTTIME jump did not trigger S3 resume".to_owned());
+    };
+    if !r1.contains("S3") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("unexpected clock jump reason: {r1}"));
+    }
+    // Multi-wave signals within 25s debounce window (PlaidBox fast/net/modem + bt_woke) MUST coalesce
+    std::fs::write(&s3_path, "1798500001\n").map_err(|e| format!("write s3_resume failed: {e}"))?;
+    if det.poll_with_gap_at(6_500, t0 + Duration::from_secs(7)).is_some() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("follow-up s3_resume wave within 25s was not debounced".to_owned());
+    }
+    std::fs::write(&woke_path, "1798500002\n").map_err(|e| format!("write bt_woke failed: {e}"))?;
+    if det.poll_with_gap_at(6_500, t0 + Duration::from_secs(17)).is_some() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("follow-up bt_woke wave within 25s was not debounced".to_owned());
+    }
+    // A genuine subsequent wake after >25s MUST trigger again
+    std::fs::write(&s3_path, "1798500099\n").map_err(|e| format!("write s3_resume 2 failed: {e}"))?;
+    if det.poll_with_gap_at(6_500, t0 + Duration::from_secs(30)).is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("new s3_resume after debounce window did not trigger".to_owned());
+    }
+
+    let wifi_pw_redacted = crate::redact_diag_line(
+        r#"cfg wifi_passphrase=TopSecretWifi99, psk=abc12345 {"car_softap_passphrase": "SoftApSecret88", "wifi_passphrase":"JsonWifi77"}"#,
+    );
+    if wifi_pw_redacted.contains("TopSecretWifi99")
+        || wifi_pw_redacted.contains("abc12345")
+        || wifi_pw_redacted.contains("SoftApSecret88")
+        || wifi_pw_redacted.contains("JsonWifi77")
+    {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("wifi/softap passphrase not redacted: {wifi_pw_redacted}"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`),
 /// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict, corrupt pairrecord
-/// self-heal, wired-priority phase arbitration, media sink reset, diag redaction, and `1.0.16` version invariants.
+/// self-heal, wired-priority phase arbitration, media sink reset, diag redaction,
+/// shared Wi-Fi prefs, S3 Bluetooth hooks, and `1.0.17` version invariants.
 pub fn run_cli_selftest() -> Result<String, String> {
-    if VERSION != "1.0.16" {
-        return Err(format!("expected carplay-d VERSION 1.0.16, got {VERSION}"));
+    if VERSION != "1.0.17" {
+        return Err(format!("expected carplay-d VERSION 1.0.17, got {VERSION}"));
     }
     selftest_diag_redaction().map_err(|e| format!("diag redaction selftest failed: {e}"))?;
     selftest_pair_records().map_err(|e| format!("pairrecord selftest failed: {e}"))?;
     selftest_phase_arbiter().map_err(|e| format!("phase arbiter selftest failed: {e}"))?;
     selftest_media_sink_reset().map_err(|e| format!("media sink reset selftest failed: {e}"))?;
+    selftest_shared_wifi_prefs().map_err(|e| format!("shared wifi prefs selftest failed: {e}"))?;
+    selftest_bt_power_script_patching().map_err(|e| format!("bt-power patch selftest failed: {e}"))?;
+    selftest_s3_resume_detector().map_err(|e| format!("s3 resume detector selftest failed: {e}"))?;
     let wired_frames = run_single_loopback(true).map_err(|e| format!("wired loopback failed: {e}"))?;
     let wireless_frames = run_single_loopback(false).map_err(|e| format!("wireless loopback failed: {e}"))?;
     crate::media_ws::selftest_audio_pipeline().map_err(|e| format!("audio pipeline selftest failed: {e}"))?;
     crate::mdns_tesla::run_mdns_conflict_selftest().map_err(|e| format!("raw mdns conflict selftest failed: {e}"))?;
     crate::car_ap::selftest_dhcp_packet().map_err(|e| format!("routerless dhcp selftest failed: {e}"))?;
     Ok(format!(
-        "CARPLAY_SELFTEST_OK ver={VERSION} wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) pairrecord=selfheal arbiter=wired-prio media=gen-reset audio=aac+lpcm mdns5353=pass dhcp=routerless mfi=ecdsa-p256 hid=2finger"
+        "CARPLAY_SELFTEST_OK ver={VERSION} wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) pairrecord=selfheal arbiter=wired-prio media=gen-reset audio=aac+lpcm mdns5353=pass dhcp=routerless sharedwifi=pass s3bt=pass mfi=ecdsa-p256 hid=2finger"
     ))
 }
 
@@ -945,8 +1116,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_is_1_0_16() {
-        assert_eq!(VERSION, "1.0.16");
+    fn version_is_1_0_17() {
+        assert_eq!(VERSION, "1.0.17");
     }
 
     #[test]
@@ -967,6 +1138,21 @@ mod tests {
     #[test]
     fn diag_redaction_scrubs_udid_mac_pem_and_psk_preserving_timestamps_and_vidpid() {
         assert_eq!(selftest_diag_redaction(), Ok(()));
+    }
+
+    #[test]
+    fn shared_wifi_prefs_migration_and_toggle_preservation() {
+        assert_eq!(selftest_shared_wifi_prefs(), Ok(()));
+    }
+
+    #[test]
+    fn bt_power_mcu_and_tcu_script_patching() {
+        assert_eq!(selftest_bt_power_script_patching(), Ok(()));
+    }
+
+    #[test]
+    fn s3_resume_detector_and_wifi_passphrase_redaction() {
+        assert_eq!(selftest_s3_resume_detector(), Ok(()));
     }
 }
 

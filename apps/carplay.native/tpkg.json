@@ -3,7 +3,7 @@
   "app_id": "carplay.native",
   "name": "PlaidBox 原生 CarPlay",
   "launcher_title_ascii": "CarPlay",
-  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持车机自建 5GHz 专属热点（ve-cp0 双频并发 + 无网关 DHCP 保留手机 5G 上网，手机无需开热点）+ 原车蓝牙零外设无线 CarPlay + 手套箱 USB 即插即用、1920×1200 16:10 60fps 满屏与原车音响直出。",
+  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持车机自建 5GHz 专属热点（ve-cp0 双频并发 + 无网关 DHCP 保留手机 5G 上网）与共享 Wi-Fi 双模式切换 + 原车蓝牙零外设无线（含 S3 休眠唤醒自愈）+ 手套箱 USB 即插即用、1920×1200 16:10 60fps 满屏与原车音响直出。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.16",
+  "version": "1.0.17",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#3e6ae1,#1d4ed8)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.16 彻底根治有线 CarPlay 点击「信任」并输入密码后仍卡在信任引导页不跳转的问题：① 修复 iOS 16/17/18/26 输密码解锁 SEP 期间返回的 EscrowLocked / PasscodeRequired / MCChallengeRequired 被误判为致命错误而断链重连的根因；② 提前订阅 notification_proxy 并在静默期以 1.8 秒节奏直接重发同证书 Pair（消除 23 秒假探测死区），同时移除易误杀新证书的多余 ValidatePair 二次校验；③ 信任落盘瞬间立即切入「已信任 · 正在拉起 CarPlay 画面」状态，严禁 iOS 17+ 在刚信任后的短暂缓冲期误降级至无 CarPlay 的 wIndex=3 模式，改用 3 秒级 wIndex=4 退避重试；④ 加固多台 iPhone 混用下的配对记录回退，并新增 /api/diag 与脱敏握手日志落盘便于定位。",
+  "changelog": "v1.0.17 彻底修复 v1.0.16 共享 Wi-Fi 无线通道回归与车机 S3 休眠后蓝牙无法恢复的问题（#5）：① 在设置弹窗新增「无线网络通道」切换（车载 5GHz 专网 / 共享 Wi-Fi 连热点），持久化记录通道偏好（关闭再重开无线不再强行覆写为车载热点），支持自动读取车机 ConnMan 已保存热点密码及手动指定 SSID/密码，并严格脱敏 /api/status 与 /api/diag 中的密码与日志；② 根治车机 S3 休眠/唤醒丢蓝牙且必须重启车机的死锁：内存无损增强 bt-power-mcu 与 bt-power-tcu 钩子，休眠断电前先停齐 BlueZ/btd 消费端并带电执行 HCIDEVDOWN 卸载 HCI，唤醒后按 QCA6595 固件加载时序（qca_setup 2.2s）安全拉起 bluetoothd、Adapter1 上电、obexd/btd-helper 与 btd/qtcar-bluetooth，并防止 2025 固件误入 stack-lgit；③ 新增基于 CLOCK_MONOTONIC 休眠标志与 CLOCK_BOOTTIME/s3_resume/bt_woke 防抖合一唤醒自愈机制（休眠数小时不早过期、不打断已重连会话），卸载/禁用时彻底清理内存挂载。",
   "compatibility": {
     "platforms": [
       "infoz"

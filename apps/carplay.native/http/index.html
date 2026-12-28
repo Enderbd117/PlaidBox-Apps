@@ -360,6 +360,28 @@
     box-shadow: var(--seg-shadow);
   }
 
+  /* Shared Wi-Fi Compact Config Box inside Settings Modal */
+  #shared-wifi-panel {
+    display: none; flex-direction: column; gap: 8px;
+    padding: 11px 12px; border-radius: 12px;
+    background: var(--soft); border: 1px solid var(--border);
+  }
+  #shared-wifi-panel.open { display: flex; }
+  .wifi-status-pill {
+    font-size: 12px; line-height: 1.45; color: var(--sub);
+    padding: 7px 10px; border-radius: 9px;
+    background: var(--card); border: 1px solid var(--border);
+    word-break: break-all;
+  }
+  .wifi-status-pill.ok { border-color: rgba(34, 197, 94, 0.42); color: var(--text); }
+  .wifi-status-pill.warn { border-color: rgba(245, 158, 11, 0.45); color: var(--text); }
+  .txt-input {
+    width: 100%; padding: 8px 10px; border-radius: 9px;
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    font-size: 12.5px; outline: none; user-select: text;
+  }
+  .txt-input:focus { border-color: var(--accent); }
+
   /* Collapsed Troubleshooting Section */
   .trouble-toggle {
     width: 100%; display: flex; align-items: center; justify-content: space-between;
@@ -558,6 +580,23 @@
       </button>
     </div>
 
+    <div class="sec-group">
+      <div class="sec-lbl">无线网络通道</div>
+      <div class="seg seg-2" id="seg-wifi-mode">
+        <button data-val="car_ap" onclick="setWifiChannel('car_ap')">车载 5GHz 专网</button>
+        <button data-val="shared_wifi" onclick="setWifiChannel('shared_wifi')">共享 Wi-Fi（连热点）</button>
+      </div>
+      <div id="shared-wifi-panel">
+        <div class="wifi-status-pill" id="shared-wifi-status">正在检测车机当前 Wi-Fi…</div>
+        <input class="txt-input" id="inp-shared-ssid" type="text" autocomplete="off" placeholder="指定共享 Wi-Fi 名称（留空自动跟随车机当前 Wi-Fi）">
+        <input class="txt-input" id="inp-shared-pass" type="password" autocomplete="off" placeholder="热点密码（留空自动读取车机已保存密码）">
+        <div class="row">
+          <button type="button" class="btn sm primary" id="btn-save-shared-wifi" onclick="saveSharedWifiConfig()">保存共享 Wi-Fi 配置</button>
+          <button type="button" class="btn sm" onclick="clearSharedWifiOverride()">清空自定义（恢复自动识别）</button>
+        </div>
+      </div>
+    </div>
+
     <div class="divider"></div>
 
     <div class="sec-group">
@@ -613,7 +652,7 @@
   'use strict';
   const API = 'http://127.0.0.1:49530';
   const WS_URL = 'ws://127.0.0.1:49530/ws';
-  const UI_VERSION = '1.0.16';
+  const UI_VERSION = '1.0.17';
   const WS_BACKOFF_MS = [400, 800, 1500, 2500];
   const KEYFRAME_MIN_INTERVAL_MS = 1500;
 
@@ -663,6 +702,7 @@
   let manualMfiOpen = false;
   let wirelessBusy = false;
   let prefsSaving = false;
+  let sharedSsidDirty = false;
   let usbRecoverBusy = false;
   let usbRecoverCooldownUntil = 0;
   let resetTrustBusy = false;
@@ -1769,6 +1809,14 @@
     document.querySelectorAll('.btn-usb-recover').forEach((b) => { b.disabled = disableUsb; });
   }
 
+  function getWifiChannelMode(st) {
+    const prefs = (st && st.prefs) || {};
+    if (prefs.wireless_net_mode === 'shared_wifi' || prefs.wireless_net_mode === 'car_ap') {
+      return prefs.wireless_net_mode;
+    }
+    return prefs.car_softap_enabled === false && prefs.mode !== 'wired' ? 'shared_wifi' : 'car_ap';
+  }
+
   function computeWirelessEnabled(st) {
     if (!st || !st.prefs) return false;
     if (st.prefs.mode === 'wired') return false;
@@ -1777,12 +1825,52 @@
     if (wp.native_bluez_supported) {
       return !!(wp.native_bluez_active || st.prefs.native_bluez_mode);
     }
-    return !!(ap.active || wp.bluez_dbus_ready || st.prefs.car_softap_enabled);
+    return !!(ap.active || wp.bluez_dbus_ready || getWifiChannelMode(st) === 'shared_wifi' || st.prefs.car_softap_enabled);
   }
 
   function syncSettingsControls() {
     const st = lastStatus;
     const prefs = (st && st.prefs) || { width_mm: 240, tesla_bt_audio_bypass: false };
+    const wp = (st && st.wireless_probe) || {};
+    const wifiMode = getWifiChannelMode(st);
+    document.querySelectorAll('#seg-wifi-mode button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.val === wifiMode);
+    });
+    const swPanel = document.getElementById('shared-wifi-panel');
+    if (swPanel) {
+      swPanel.classList.toggle('open', wifiMode === 'shared_wifi');
+    }
+    const swStatus = document.getElementById('shared-wifi-status');
+    if (swStatus) {
+      const hasManualPass = !!(st && st.has_wifi_passphrase);
+      const customSsid = (prefs.wifi_ssid || '').trim();
+      if (wp.wlan_ssid && wp.wlan_ip) {
+        if (wp.wlan_has_saved_passphrase || hasManualPass) {
+          swStatus.className = 'wifi-status-pill ok';
+          swStatus.textContent = '✓ 已连接车机 Wi-Fi「' + wp.wlan_ssid + '」(' + wp.wlan_ip + ') · ' +
+            (hasManualPass ? '使用已填密码' : '已自动读取车机保存的热点密码');
+        } else {
+          swStatus.className = 'wifi-status-pill warn';
+          swStatus.textContent = '已连接车机 Wi-Fi「' + wp.wlan_ssid + '」(' + wp.wlan_ip + ') · 若需蓝牙自动拉起手机，请在下方补充热点密码';
+        }
+      } else if (customSsid) {
+        swStatus.className = 'wifi-status-pill warn';
+        swStatus.textContent = '已指定共享 Wi-Fi「' + customSsid + '」· 请确认车机与手机连入该热点';
+      } else {
+        swStatus.className = 'wifi-status-pill';
+        swStatus.textContent = '请先在特斯拉系统右上角 Wi-Fi 连接随身 Wi-Fi / 路由器 / 手机热点（支持自动读取密码）';
+      }
+    }
+    const inpSsid = document.getElementById('inp-shared-ssid');
+    if (inpSsid && !sharedSsidDirty && document.activeElement !== inpSsid) {
+      inpSsid.value = prefs.wifi_ssid || '';
+    }
+    const inpPass = document.getElementById('inp-shared-pass');
+    if (inpPass && document.activeElement !== inpPass) {
+      inpPass.placeholder = (st && st.has_wifi_passphrase)
+        ? '已保存自定义密码（留空保持不变，点右侧清空恢复自动读取）'
+        : '热点密码（留空自动读取车机已保存密码）';
+    }
     document.querySelectorAll('#seg-dpi button').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.val) === Number(prefs.width_mm || 240));
     });
@@ -1914,13 +2002,21 @@
         sw.disabled = btSwitching;
       });
 
-      const phoneJoined = st.connected_transport === 'wireless' || activeConnecting;
+      const phoneJoined = st.connected_transport === 'wireless' || st.connected_transport === 'wireless_lan' || activeConnecting;
+      const wifiMode = getWifiChannelMode(st);
+      const isSharedWifi = wifiMode === 'shared_wifi';
+      const netStepLabel = isSharedWifi ? '共享 Wi-Fi' : '5GHz 专网';
+      const sharedWifiReady = !!(wp.wlan_ip && (wp.wlan_ssid || (st.prefs && st.prefs.wifi_ssid)));
       const wSub = btSwitching
-        ? '正在配置车载 5GHz 专网与蓝牙（约 6~8 秒）…'
+        ? (isSharedWifi ? '正在配置原车蓝牙与共享 Wi-Fi 通道（约 6~8 秒）…' : '正在配置车载 5GHz 专网与蓝牙（约 6~8 秒）…')
         : wirelessOn
-          ? (ap.active
-              ? ('已开启 · ' + (ap.ssid || 'Tesla-CarPlay') + (phoneJoined ? ' · 手机已接入' : '（手机保持 5G 流量）'))
-              : '已开启 · 正在准备车载 5GHz 专网…')
+          ? (isSharedWifi
+              ? (wp.wlan_ssid
+                  ? ('已开启 · 共享 Wi-Fi「' + wp.wlan_ssid + '」' + (phoneJoined ? ' · 手机已接入' : ''))
+                  : '已开启 · 共享 Wi-Fi（请先在车机右上角连接热点）')
+              : (ap.active
+                  ? ('已开启 · ' + (ap.ssid || 'Tesla-CarPlay') + (phoneJoined ? ' · 手机已接入' : '（手机保持 5G 流量）'))
+                  : '已开启 · 正在准备车载 5GHz 专网…'))
           : '已关闭 · 当前仅使用手套箱有线直连';
       document.getElementById('wait-wireless-sub').textContent = wSub;
       document.getElementById('modal-wireless-sub').textContent = wSub;
@@ -1941,14 +2037,16 @@
         titleEl.textContent = 'CarPlay 投屏中';
         subEl.textContent = '正在恢复全屏画面…';
         setStep(1, 'done', usbDetected ? 'USB 接入' : '蓝牙待命');
-        setStep(2, 'done', usbDetected ? '已信任' : '5GHz 专网');
+        setStep(2, 'done', usbDetected ? '已信任' : netStepLabel);
         setStep(3, 'done', '投屏就绪');
         line1.className = 'step-line done'; line2.className = 'step-line done';
         renderWiredGuide({ show: false });
       } else if (btSwitching) {
         titleEl.textContent = '正在配置无线通道…';
-        subEl.textContent = '正在无损切换原车蓝牙与 5GHz 专网，请稍候';
-        setStep(1, 'active', '蓝牙待命'); setStep(2, '', '5GHz 专网'); setStep(3, '', '投屏就绪');
+        subEl.textContent = isSharedWifi
+          ? '正在无损切换原车蓝牙并绑定共享 Wi-Fi，请稍候'
+          : '正在无损切换原车蓝牙与 5GHz 专网，请稍候';
+        setStep(1, 'active', '蓝牙待命'); setStep(2, '', netStepLabel); setStep(3, '', '投屏就绪');
         line1.className = 'step-line'; line2.className = 'step-line';
         renderWiredGuide({ show: false });
       } else if (phase === 'IPHONE_LOCKED') {
@@ -2065,9 +2163,9 @@
         titleEl.textContent = '正在建立 CarPlay 连接…';
         subEl.textContent = usbDetected
           ? '手机已信任，正在完成 CarPlay 加密握手并拉起画面，请勿拔线…'
-          : '手机正在通过车载 5GHz 专网建立 CarPlay 投屏';
+          : (isSharedWifi ? '手机正在通过共享 Wi-Fi 建立 CarPlay 投屏' : '手机正在通过车载 5GHz 专网建立 CarPlay 投屏');
         setStep(1, 'done', usbDetected ? 'USB 接入' : '蓝牙待命');
-        setStep(2, 'done', usbDetected ? '已信任' : '5GHz 专网');
+        setStep(2, 'done', usbDetected ? '已信任' : netStepLabel);
         setStep(3, 'active', '投屏就绪');
         line1.className = 'step-line done'; line2.className = 'step-line lit';
         renderWiredGuide(usbDetected ? {
@@ -2079,9 +2177,11 @@
         } : { show: false });
       } else if (wirelessOn) {
         titleEl.textContent = '正在等待 iPhone 连接';
-        subEl.textContent = '保持手机蓝牙与 Wi-Fi 开启即可自动投屏，或直接插入手套箱数据线';
+        subEl.textContent = isSharedWifi
+          ? '保持手机与车机连入同一共享 Wi-Fi 并开启蓝牙即可自动投屏，或直接插入手套箱数据线'
+          : '保持手机蓝牙与 Wi-Fi 开启即可自动投屏，或直接插入手套箱数据线';
         setStep(1, btReady ? 'done' : 'active', '蓝牙待命');
-        setStep(2, ap.active ? 'active' : '', '5GHz 专网');
+        setStep(2, (isSharedWifi ? sharedWifiReady : ap.active) ? 'active' : '', netStepLabel);
         setStep(3, '', '投屏就绪');
         line1.className = btReady ? 'step-line lit' : 'step-line';
         line2.className = 'step-line';
@@ -2089,7 +2189,7 @@
       } else {
         titleEl.textContent = '请插入手套箱 USB 数据线';
         subEl.textContent = '插线即连 60fps；也可开启下方开关启用无线自动直连';
-        setStep(1, '', '蓝牙待命'); setStep(2, '', '5GHz 专网'); setStep(3, '', '投屏就绪');
+        setStep(1, '', '蓝牙待命'); setStep(2, '', netStepLabel); setStep(3, '', '投屏就绪');
         line1.className = 'step-line'; line2.className = 'step-line';
         renderWiredGuide({ show: false });
       }
@@ -2137,6 +2237,7 @@
   // ---- Modal & Settings Actions (Instant Apply) ----
   window.openSettings = () => {
     releaseAllPointers();
+    sharedSsidDirty = false;
     syncSettingsControls();
     syncRecoveryButtons();
     document.getElementById('settings-mask').classList.add('open');
@@ -2232,14 +2333,112 @@
     );
   };
 
+  window.setWifiChannel = async (mode) => {
+    if (prefsSaving) return;
+    prefsSaving = true;
+    showToast(
+      mode === 'shared_wifi' ? '正在切换为共享 Wi-Fi 无线通道…' : '正在切换为车载 5GHz 专网…',
+      ''
+    );
+    try {
+      const r = await apiFetch('/api/wifi/channel', {
+        method: 'POST',
+        timeoutMs: 25000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      if (r && r.ok) {
+        if (lastStatus && lastStatus.prefs) {
+          lastStatus.prefs.wireless_net_mode = mode;
+          if (lastStatus.prefs.mode !== 'wired') {
+            lastStatus.prefs.car_softap_enabled = (mode === 'car_ap');
+          }
+        }
+        syncSettingsControls();
+        showToast(r.message || '无线网络通道已切换', 'ok');
+      } else {
+        showToast((r && r.error) || '切换无线网络通道失败', 'err');
+      }
+      await pollStatus();
+    } catch (e) {
+      showToast(e.message || '切换无线网络通道失败', 'err');
+    } finally {
+      prefsSaving = false;
+    }
+  };
+
+  window.saveSharedWifiConfig = async () => {
+    if (prefsSaving) return;
+    const ssidEl = document.getElementById('inp-shared-ssid');
+    const passEl = document.getElementById('inp-shared-pass');
+    const ssidVal = ssidEl ? ssidEl.value.trim() : '';
+    const passVal = passEl ? passEl.value : '';
+    const body = { mode: 'shared_wifi', wifi_ssid: ssidVal };
+    if (passVal.length > 0) {
+      body.wifi_passphrase = passVal;
+    }
+    prefsSaving = true;
+    try {
+      const r = await apiFetch('/api/wifi/channel', {
+        method: 'POST',
+        timeoutMs: 20000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (r && r.ok) {
+        sharedSsidDirty = false;
+        if (passEl) passEl.value = '';
+        showToast(r.message || '共享 Wi-Fi 配置已保存', 'ok');
+      } else {
+        showToast((r && r.error) || '保存共享 Wi-Fi 配置失败', 'err');
+      }
+      await pollStatus();
+    } catch (e) {
+      showToast(e.message || '保存共享 Wi-Fi 配置失败', 'err');
+    } finally {
+      prefsSaving = false;
+    }
+  };
+
+  window.clearSharedWifiOverride = async () => {
+    if (prefsSaving) return;
+    prefsSaving = true;
+    try {
+      const r = await apiFetch('/api/wifi/channel', {
+        method: 'POST',
+        timeoutMs: 20000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'shared_wifi', wifi_ssid: '', clear_passphrase: true }),
+      });
+      if (r && r.ok) {
+        sharedSsidDirty = false;
+        const ssidEl = document.getElementById('inp-shared-ssid');
+        const passEl = document.getElementById('inp-shared-pass');
+        if (ssidEl) ssidEl.value = '';
+        if (passEl) passEl.value = '';
+        showToast('已恢复自动跟随车机 Wi-Fi 并自动读取已存密码', 'ok');
+      } else {
+        showToast((r && r.error) || '操作失败', 'err');
+      }
+      await pollStatus();
+    } catch (e) {
+      showToast(e.message || '操作失败', 'err');
+    } finally {
+      prefsSaving = false;
+    }
+  };
+
   window.toggleWirelessUnified = async () => {
     if (wirelessBusy) return;
     const currentlyOn = computeWirelessEnabled(lastStatus);
     const enable = !currentlyOn;
+    const isShared = getWifiChannelMode(lastStatus) === 'shared_wifi';
     wirelessBusy = true;
     pollStatus();
     showToast(
-      enable ? '正在一键开启车载 5GHz 专网与原车蓝牙…' : '正在关闭无线 CarPlay 并恢复原厂蓝牙…',
+      enable
+        ? (isShared ? '正在一键开启共享 Wi-Fi 与原车蓝牙无线通道…' : '正在一键开启车载 5GHz 专网与原车蓝牙…')
+        : '正在关闭无线 CarPlay 并恢复原厂蓝牙…',
       ''
     );
     try {
@@ -2574,6 +2773,10 @@
   };
 
   // Initialize
+  const inpSharedSsid = document.getElementById('inp-shared-ssid');
+  if (inpSharedSsid) {
+    inpSharedSsid.addEventListener('input', () => { sharedSsidDirty = true; });
+  }
   syncNightMode(false);
   connectWs();
   connectTesla9010();

@@ -1,4 +1,4 @@
-//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.15)
+//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.17)
 //!
 //! Pure-Rust, zero-dongle, offline-MFi wired USB (`nusb` + `smoltcp` NCM) & wireless
 //! (`zbus` BlueZ + `wlan0` mDNS AirPlay + LAN upstream relay) CarPlay engine for Tesla INFOZ.
@@ -66,8 +66,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::bt_tesla::{
-    TeslaBluezBluetooth, TeslaWirelessProbe, ensure_isolated_bluez, is_native_bt_switching,
-    probe_tesla_wireless, set_native_bluez_mode,
+    TeslaBluezBluetooth, TeslaWirelessProbe, cli_bt_post_wake, cli_bt_pre_off, cli_bt_rollback,
+    ensure_bluez_adapter_powered_sync, ensure_isolated_bluez, heal_native_bluez_after_s3,
+    is_native_bt_switching, is_s3_suspend_in_progress, probe_tesla_wireless, set_native_bluez_mode,
+    wait_bt_power_unlocked,
 };
 use crate::car_ap::{CAR_AP_IFACE, CAR_AP_IPV4, CarSoftApManager, CarSoftApStatus, is_softap_supported};
 use crate::mdns_tesla::TeslaSharedMdns;
@@ -133,6 +135,13 @@ pub struct CarPlayPrefs {
     /// iAP2 without turning on Personal Hotspot and keeps its own 5G cellular data for internet.
     #[serde(default = "def_true")]
     pub car_softap_enabled: bool,
+    /// User's selected wireless transport channel: "car_ap" (dedicated 5GHz ve-cp0 SoftAP) |
+    /// "shared_wifi" (car wlan0 joined to shared hotspot / router / portable Wi-Fi).
+    /// Persisted across wireless off/on toggles so switching wireless off never resets shared_wifi.
+    #[serde(default)]
+    pub wireless_net_mode: String,
+    #[serde(default)]
+    pub net_mode_migrated_v117: bool,
     #[serde(default)]
     pub car_softap_ssid: String,
     #[serde(default)]
@@ -168,6 +177,8 @@ impl Default for CarPlayPrefs {
             upstream_ws_url: String::new(),
             native_bluez_mode: false,
             car_softap_enabled: true,
+            wireless_net_mode: "car_ap".to_owned(),
+            net_mode_migrated_v117: true,
             car_softap_ssid: String::new(),
             car_softap_passphrase: String::new(),
         }
@@ -190,7 +201,7 @@ fn generate_default_softap_passphrase() -> String {
 }
 
 impl CarPlayPrefs {
-    fn sanitize(&mut self) -> bool {
+    pub(crate) fn sanitize(&mut self) -> bool {
         let mut dirty = false;
         let sw = self.width.clamp(800, 2560) & !1;
         let sh = self.height.clamp(480, 1600) & !1;
@@ -211,6 +222,21 @@ impl CarPlayPrefs {
             self.canvas_fit = "contain".to_owned();
             dirty = true;
         }
+        if self.wireless_net_mode != "car_ap" && self.wireless_net_mode != "shared_wifi" {
+            self.wireless_net_mode = if !self.car_softap_enabled && self.mode != "wired" {
+                "shared_wifi".to_owned()
+            } else {
+                "car_ap".to_owned()
+            };
+            dirty = true;
+        }
+        if self.mode != "wired" {
+            let want_ap = self.wireless_net_mode == "car_ap";
+            if self.car_softap_enabled != want_ap {
+                self.car_softap_enabled = want_ap;
+                dirty = true;
+            }
+        }
         if self.car_softap_ssid.trim().is_empty() {
             self.car_softap_ssid = generate_default_softap_ssid();
             dirty = true;
@@ -222,7 +248,7 @@ impl CarPlayPrefs {
         dirty
     }
 
-    fn load(path: &Path) -> Self {
+    pub(crate) fn load(path: &Path) -> Self {
         let mut p: Self = fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -241,6 +267,15 @@ impl CarPlayPrefs {
             p.res_migrated_v106 = true;
             dirty = true;
         }
+        if !p.net_mode_migrated_v117 {
+            if !p.car_softap_enabled && p.mode != "wired" {
+                p.wireless_net_mode = "shared_wifi".to_owned();
+            } else if p.wireless_net_mode != "shared_wifi" {
+                p.wireless_net_mode = "car_ap".to_owned();
+            }
+            p.net_mode_migrated_v117 = true;
+            dirty = true;
+        }
         if p.sanitize() {
             dirty = true;
         }
@@ -248,6 +283,13 @@ impl CarPlayPrefs {
             p.save(path);
         }
         p
+    }
+
+    pub(crate) fn redacted_for_api(&self) -> Self {
+        let mut copy = self.clone();
+        copy.wifi_passphrase.clear();
+        copy.car_softap_passphrase.clear();
+        copy
     }
 
     fn save(&self, path: &Path) {
@@ -642,6 +684,7 @@ struct StatusResponse {
     connected_transport: String,
     selftest_running: bool,
     airplay_paired: bool,
+    has_wifi_passphrase: bool,
     mfi: MfiStatus,
     qr_portal: QrPortalStatus,
     video: VideoStatsSnapshot,
@@ -674,10 +717,6 @@ impl RunningSupervisors {
             lan_mdns_listener: None,
             lan_bonjour: None,
         }
-    }
-
-    fn has_wireless_bt(&self) -> bool {
-        self.wireless.is_some()
     }
 
     fn set_wired(&mut self, next: Arc<WiredBootstrap>) {
@@ -1009,6 +1048,7 @@ struct AppState {
     /// Serializes supervisor start/stop/restart lifecycle operations strictly outside `supervisors`.
     supervisor_op_lock: Mutex<()>,
     supervisors: Mutex<RunningSupervisors>,
+    has_wireless_bt: AtomicBool,
     identity: AirPlayIdentity,
     pairings: Arc<PairingStore>,
     host_ids_path: PathBuf,
@@ -1069,7 +1109,7 @@ impl AppState {
             let ssid = if !p.wifi_ssid.trim().is_empty() {
                 p.wifi_ssid.trim().to_owned()
             } else {
-                probe.wlan_ssid.unwrap_or_default()
+                probe.wlan_ssid.clone().unwrap_or_default()
             };
             if !ssid.is_empty() {
                 let (passphrase, security) = if !p.wifi_passphrase.is_empty() {
@@ -1079,11 +1119,18 @@ impl AppState {
                 } else {
                     (String::new(), Iap2WirelessSecurity::None)
                 };
+                let iface = if probe.wlan_iface.as_deref() == Some(CAR_AP_IFACE) {
+                    None
+                } else if probe.wlan_ip.is_some() || probe.wlan_ssid.as_deref() == Some(ssid.as_str()) {
+                    probe.wlan_iface
+                } else {
+                    None
+                };
                 Some(WifiConfig {
                     ssid,
                     passphrase,
                     security,
-                    interface: probe.wlan_iface,
+                    interface: iface,
                 })
             } else {
                 None
@@ -1133,6 +1180,7 @@ impl AppState {
         {
             let mut sup = self.supervisors.lock();
             sup.stop_all();
+            self.has_wireless_bt.store(false, Ordering::Release);
         }
         *self.active_link.write() = None;
         self.phase_state.write().reset_for_restart();
@@ -1266,6 +1314,7 @@ impl AppState {
             {
                 let mut sup = self.supervisors.lock();
                 sup.stop_wireless();
+                self.has_wireless_bt.store(false, Ordering::Release);
             }
             set_wireless_firewall(false);
             self.car_ap.stop();
@@ -1279,6 +1328,7 @@ impl AppState {
         };
         let mut sup = self.supervisors.lock();
         sup.stop_wireless();
+        self.has_wireless_bt.store(false, Ordering::Release);
         set_wireless_firewall(false);
         self.start_wireless_locked(&mut sup, &prefs, &mfi_auth);
     }
@@ -1291,6 +1341,149 @@ impl AppState {
             self.restart_wireless_only_serialized();
         } else {
             self.restart_supervisors_serialized();
+        }
+    }
+
+    fn start_lan_airplay_companion(
+        self: &Arc<Self>,
+        sup: &mut RunningSupervisors,
+        cfg: &SessionConfig,
+        prefs: &CarPlayPrefs,
+        mfi_auth: &Arc<dyn cars_mfi::MfiAuthenticator>,
+        bind_iface: Option<&str>,
+        bind_ip: IpAddr,
+        force_raw_iface: Option<&str>,
+        label: &str,
+    ) -> bool {
+        let Ok(mut air_play) = CarPlayConfig::air_play(cfg) else {
+            return false;
+        };
+        air_play.disable_audio_output = prefs.tesla_bt_audio_bypass;
+        air_play.main_buffered_audio = !prefs.tesla_bt_audio_bypass;
+        air_play.microphone = !prefs.tesla_bt_audio_bypass;
+        air_play.microphone_opus = !prefs.tesla_bt_audio_bypass;
+        let os = OsNetStack::shared();
+        let binds = collect_wlan_bind_addrs(bind_iface, bind_ip);
+
+        let st_link_weak = Arc::downgrade(self);
+        let sink_kf = self.sink.clone();
+        let links = Arc::new(CarPlayLinks::new(
+            Arc::new(move |_| sink_kf.request_keyframe()),
+            Arc::new(move |lnk| {
+                if let Some(st) = st_link_weak.upgrade() {
+                    if let Some(l) = lnk {
+                        let _ = l.night_mode(st.night_mode.load(Ordering::Acquire));
+                        *st.active_link.write() = Some(l);
+                        let audio_zh = if st.prefs.read().tesla_bt_audio_bypass {
+                            "原车蓝牙音频直通"
+                        } else {
+                            "车机原生音响直出"
+                        };
+                        let zh = format!("无线同网 CarPlay 60fps 投屏中（{audio_zh}）");
+                        st.phase_state.write().set_transport_streaming("wireless_lan", &zh);
+                        st.log("[无线同网] CarPlay 会话已上线");
+                    } else if st.phase_state.write().clear_transport(
+                        "wireless_lan",
+                        "WAIT_CABLE",
+                        "无线 CarPlay 会话已断开，等待重新连接...",
+                    ) {
+                        *st.active_link.write() = None;
+                        st.sink.clear_stream();
+                        st.log("[无线同网] CarPlay 会话已断开");
+                    }
+                }
+            }),
+        ));
+
+        let listener_cb = Arc::new(DaemonLanAirPlayListener {
+            state: Arc::downgrade(self),
+            links: links.clone(),
+        });
+        let base_media = CarPlayMediaEngine::new(
+            self.sink.clone() as Arc<dyn MediaSink>,
+            !prefs.tesla_bt_audio_bypass,
+        );
+        let links_fb = links.clone();
+        let media: Arc<dyn AirPlayMediaHandler> = reporting_feedback(
+            base_media as Arc<dyn AirPlayMediaHandler>,
+            Arc::new(move |session| links_fb.heard(session)),
+        );
+
+        let id = self.identity.clone();
+        let pr = self.pairings.clone();
+        let mf = mfi_auth.clone();
+        let ap_clone = air_play.clone();
+        let os_clone = os.clone();
+        let st_err_weak = Arc::downgrade(self);
+        let l = AirPlayListener::new(
+            os.clone(),
+            binds.clone(),
+            CarPlayConfig::PORT,
+            Arc::new(move |conn| {
+                AirPlaySession::new(
+                    conn,
+                    os_clone.clone(),
+                    ap_clone.clone(),
+                    id.clone(),
+                    pr.clone(),
+                    Some(mf.clone()),
+                    listener_cb.clone(),
+                    media.clone(),
+                    Arc::new(OsRandom),
+                )
+            }),
+            Arc::new(move |e| {
+                if let Some(st) = st_err_weak.upgrade() {
+                    st.log(format!("[无线 AirPlay 监听错误] {e}"));
+                }
+            }),
+        );
+        match l.start() {
+            Ok(bound_port) => {
+                air_play.port = bound_port;
+                let bonjour_log_weak = Arc::downgrade(self);
+                let bonjour_diag: cars_core::Diag = Arc::new(move |m| {
+                    if let Some(st) = bonjour_log_weak.upgrade() {
+                        st.log(format!("[无线 Bonjour] {m}"));
+                    }
+                });
+                let mut bonjour_ok = false;
+                let mdns_res = match force_raw_iface {
+                    Some(ifc) => Ok(TeslaSharedMdns::open_raw_on_iface(ifc)),
+                    None => TeslaSharedMdns::open(),
+                };
+                if let Ok(mdns) = mdns_res {
+                    let bonjour = DesktopBonjour::new(
+                        air_play,
+                        self.identity.clone(),
+                        binds.clone(),
+                        bonjour_diag,
+                        mdns,
+                        os,
+                    );
+                    match bonjour.start() {
+                        Ok(()) => {
+                            bonjour_ok = true;
+                            sup.set_lan_bonjour(Box::new(bonjour));
+                        }
+                        Err(e) => {
+                            self.log(format!("[无线 Bonjour] 启动失败: {e}"));
+                        }
+                    }
+                }
+                sup.set_lan_mdns_listener(l);
+                let addr_desc: Vec<String> = binds.iter().map(|a| a.address().to_string()).collect();
+                self.log(format!(
+                    "{label} AirPlay{}已就绪 ([{}] :{bound_port}，防火墙已放行 67/5353/7000/高端口)",
+                    if bonjour_ok { "+Bonjour " } else { " " },
+                    addr_desc.join(", ")
+                ));
+                true
+            }
+            Err(e) => {
+                self.log(format!("[无线 AirPlay] {label} 监听 {bind_ip}:7000 失败: {e}"));
+                false
+            }
         }
     }
 
@@ -1327,7 +1520,8 @@ impl AppState {
 
             let car_ap_st = self.car_ap.status();
             let cfg = self.build_session_config();
-            let want_lan_fallback = prefs.mode == "wireless" || car_ap_st.active || !self.pairings.is_empty();
+            let want_lan_fallback =
+                prefs.mode == "wireless" || car_ap_st.active || probe.wlan_ip.is_some() || !self.pairings.is_empty();
             if probe.bluez_dbus_ready || car_ap_st.active || want_lan_fallback {
                 set_wireless_firewall(true);
             }
@@ -1422,6 +1616,8 @@ impl AppState {
                 }));
                 wb.start();
                 sup.set_wireless(wb);
+                self.has_wireless_bt.store(true, Ordering::Release);
+
                 let wifi_path_desc = if car_ap_st.active {
                     format!(
                         "车机自建 {} 热点 {} (Ch {} · {})",
@@ -1429,8 +1625,11 @@ impl AppState {
                     )
                 } else {
                     format!(
-                        "车机 Wi-Fi ({})",
-                        probe.wlan_ssid.as_deref().unwrap_or("已连热点")
+                        "共享 Wi-Fi ({})",
+                        probe.wlan_ssid.as_deref().unwrap_or_else(|| {
+                            let s = prefs.wifi_ssid.trim();
+                            if s.is_empty() { "已连热点" } else { s }
+                        })
                     )
                 };
                 self.log(format!(
@@ -1450,21 +1649,23 @@ impl AppState {
                             car_ap_st.band, car_ap_st.ssid
                         )
                     } else {
-                        let ssid_label = probe.wlan_ssid.as_deref().unwrap_or("热点");
+                        let ssid_label = probe.wlan_ssid.as_deref().unwrap_or("共享 Wi-Fi");
                         format!(
-                            "无线 CarPlay 就绪（热点 {ssid_label} + 原车蓝牙{alias_hint}）：在特斯拉蓝牙连接 iPhone 即可自动无线投屏"
+                            "无线 CarPlay 就绪（共享 Wi-Fi「{ssid_label}」+ 原车蓝牙{alias_hint}）：在特斯拉蓝牙连接 iPhone 即可自动无线投屏"
                         )
                     };
                     self.set_phase("WAIT_WIRELESS", &msg);
                 }
             } else if probe.bluez_dbus_ready && cfg.wifi.is_none() {
                 if prefs.mode == "wireless" {
-                    self.set_phase(
-                        "WAIT_HOTSPOT",
-                        "原车蓝牙无线引导已就绪：请开启上方「车机自建 5GHz 专属热点」，或让车机与手机连入同一路由器/第三方热点",
-                    );
+                    let msg = if prefs.wireless_net_mode == "shared_wifi" {
+                        "原车蓝牙无线引导已就绪：请在特斯拉右上角 Wi-Fi 连接共享热点，或切回「车载 5GHz 专网」"
+                    } else {
+                        "原车蓝牙无线引导已就绪：请开启「车载 5GHz 专网」，或切换「共享 Wi-Fi」并连入同一热点"
+                    };
+                    self.set_phase("WAIT_HOTSPOT", msg);
                 }
-                self.log("[无线 CarPlay] BlueZ 蓝牙已就绪，等待车机自建热点或车机 Wi-Fi 上线...");
+                self.log("[无线 CarPlay] BlueZ 蓝牙已就绪，等待车载专网或共享 Wi-Fi 上线...");
             } else if want_lan_fallback {
                 let (bind_iface, bind_ip): (Option<&str>, Option<IpAddr>) = if car_ap_st.active {
                     (Some(CAR_AP_IFACE), Some(IpAddr::V4(CAR_AP_IPV4)))
@@ -1475,159 +1676,41 @@ impl AppState {
                     )
                 };
                 if let Some(wlan_ip) = bind_ip {
-                // 2B: Same-LAN / Car SoftAP AirPlay :7000 + Bonjour (_airplay._tcp & _carplay-ctrl._tcp)
-                if let Ok(mut air_play) = CarPlayConfig::air_play(&cfg) {
-                    air_play.disable_audio_output = prefs.tesla_bt_audio_bypass;
-                    air_play.main_buffered_audio = !prefs.tesla_bt_audio_bypass;
-                    air_play.microphone = !prefs.tesla_bt_audio_bypass;
-                    air_play.microphone_opus = !prefs.tesla_bt_audio_bypass;
-                    let os = OsNetStack::shared();
-                    let binds = collect_wlan_bind_addrs(bind_iface, wlan_ip);
-
-                    let st_link_weak = Arc::downgrade(self);
-                    let sink_kf = self.sink.clone();
-                    let links = Arc::new(CarPlayLinks::new(
-                        Arc::new(move |_| sink_kf.request_keyframe()),
-                        Arc::new(move |lnk| {
-                            if let Some(st) = st_link_weak.upgrade() {
-                                if let Some(l) = lnk {
-                                    let _ = l.night_mode(st.night_mode.load(Ordering::Acquire));
-                                    *st.active_link.write() = Some(l);
-                                    let audio_zh = if st.prefs.read().tesla_bt_audio_bypass {
-                                        "原车蓝牙音频直通"
-                                    } else {
-                                        "车机原生音响直出"
-                                    };
-                                    let zh = format!("无线同网 CarPlay 60fps 投屏中（{audio_zh}）");
-                                    st.phase_state.write().set_transport_streaming("wireless_lan", &zh);
-                                    st.log("[无线同网] CarPlay 会话已上线");
-                                } else if st.phase_state.write().clear_transport(
-                                    "wireless_lan",
-                                    "WAIT_CABLE",
-                                    "无线 CarPlay 会话已断开，等待重新连接...",
-                                ) {
-                                    *st.active_link.write() = None;
-                                    st.sink.clear_stream();
-                                    st.log("[无线同网] CarPlay 会话已断开");
-                                }
-                            }
-                        }),
-                    ));
-
-                    let listener_cb = Arc::new(DaemonLanAirPlayListener {
-                        state: Arc::downgrade(self),
-                        links: links.clone(),
-                    });
-                    let base_media = CarPlayMediaEngine::new(
-                        self.sink.clone() as Arc<dyn MediaSink>,
-                        !prefs.tesla_bt_audio_bypass,
+                    let force_raw = if car_ap_st.active { Some(CAR_AP_IFACE) } else { None };
+                    let _ = self.start_lan_airplay_companion(
+                        sup,
+                        &cfg,
+                        prefs,
+                        mfi_auth,
+                        bind_iface,
+                        wlan_ip,
+                        force_raw,
+                        "Step 2 无线同网",
                     );
-                    let links_fb = links.clone();
-                    let media: Arc<dyn AirPlayMediaHandler> = reporting_feedback(
-                        base_media as Arc<dyn AirPlayMediaHandler>,
-                        Arc::new(move |session| links_fb.heard(session)),
-                    );
-
-                    let id = self.identity.clone();
-                    let pr = self.pairings.clone();
-                    let mf = mfi_auth.clone();
-                    let ap_clone = air_play.clone();
-                    let os_clone = os.clone();
-                    let st_err_weak = Arc::downgrade(self);
-                    let l = AirPlayListener::new(
-                        os.clone(),
-                        binds.clone(),
-                        CarPlayConfig::PORT,
-                        Arc::new(move |conn| {
-                            AirPlaySession::new(
-                                conn,
-                                os_clone.clone(),
-                                ap_clone.clone(),
-                                id.clone(),
-                                pr.clone(),
-                                Some(mf.clone()),
-                                listener_cb.clone(),
-                                media.clone(),
-                                Arc::new(OsRandom),
+                    if prefs.mode == "wireless" {
+                        let ssid_label = if car_ap_st.active {
+                            car_ap_st.ssid.as_str()
+                        } else {
+                            probe.wlan_ssid.as_deref().unwrap_or("共享 Wi-Fi")
+                        };
+                        let hint = if probe.native_bluez_supported {
+                            format!(
+                                "无线热点 {ssid_label} ({wlan_ip}) 已就绪：开启无线 CarPlay 原车蓝牙引导即可自动唤醒 iPhone 无线 CarPlay"
                             )
-                        }),
-                        Arc::new(move |e| {
-                            if let Some(st) = st_err_weak.upgrade() {
-                                st.log(format!("[无线 AirPlay 监听错误] {e}"));
-                            }
-                        }),
-                    );
-                    match l.start() {
-                        Ok(bound_port) => {
-                            air_play.port = bound_port;
-                            let bonjour_log_weak = Arc::downgrade(self);
-                            let bonjour_diag: cars_core::Diag = Arc::new(move |m| {
-                                if let Some(st) = bonjour_log_weak.upgrade() {
-                                    st.log(format!("[无线 Bonjour] {m}"));
-                                }
-                            });
-                            let mut bonjour_ok = false;
-                            let mdns_res = if car_ap_st.active {
-                                Ok(TeslaSharedMdns::open_raw_on_iface(CAR_AP_IFACE))
-                            } else {
-                                TeslaSharedMdns::open()
-                            };
-                            if let Ok(mdns) = mdns_res {
-                                let bonjour = DesktopBonjour::new(
-                                    air_play,
-                                    self.identity.clone(),
-                                    binds.clone(),
-                                    bonjour_diag,
-                                    mdns,
-                                    os,
-                                );
-                                match bonjour.start() {
-                                    Ok(()) => {
-                                        bonjour_ok = true;
-                                        sup.set_lan_bonjour(Box::new(bonjour));
-                                    }
-                                    Err(e) => {
-                                        self.log(format!("[无线 Bonjour] 启动失败: {e}"));
-                                    }
-                                }
-                            }
-                            sup.set_lan_mdns_listener(l);
-                            let addr_desc: Vec<String> = binds.iter().map(|a| a.address().to_string()).collect();
-                            self.log(format!(
-                                "Step 2 无线同网 AirPlay{}已就绪 ([{}] :{bound_port}，防火墙已放行 67/5353/7000/高端口)",
-                                if bonjour_ok { "+Bonjour " } else { " " },
-                                addr_desc.join(", ")
-                            ));
-                        }
-                        Err(e) => {
-                            self.log(format!("[无线 AirPlay] 监听 {wlan_ip}:7000 失败: {e}"));
-                        }
+                        } else {
+                            format!(
+                                "无线热点 {ssid_label} ({wlan_ip}) 已就绪，等待蓝牙 iAP2 触发：原车 {} 蓝牙由电话钥匙独占，请在手套箱插免驱 USB 蓝牙棒（CSR8510）或切换有线直连",
+                                probe.tesla_bt_type
+                            )
+                        };
+                        self.set_phase("WAIT_BT_DONGLE", &hint);
                     }
-                }
-                if prefs.mode == "wireless" {
-                    let ssid_label = if car_ap_st.active {
-                        car_ap_st.ssid.as_str()
-                    } else {
-                        probe.wlan_ssid.as_deref().unwrap_or("Wi-Fi")
-                    };
-                    let hint = if probe.native_bluez_supported {
-                        format!(
-                            "无线热点 {ssid_label} ({wlan_ip}) 已就绪：点击左侧「一键开启原车蓝牙零外设无线模式」即可自动唤醒 iPhone 无线 CarPlay"
-                        )
-                    } else {
-                        format!(
-                            "无线热点 {ssid_label} ({wlan_ip}) 已就绪，等待蓝牙 iAP2 触发：原车 {} 蓝牙由电话钥匙独占，请在手套箱插免驱 USB 蓝牙棒（CSR8510）或切换有线直连",
-                            probe.tesla_bt_type
-                        )
-                    };
-                    self.set_phase("WAIT_BT_DONGLE", &hint);
-                }
                 } else if prefs.mode == "wireless" {
                     let hint = if probe.native_bluez_supported {
-                        "无线待机中：开启「车机自建 5GHz 专属热点」并点击「开启原车蓝牙零外设无线」即可免开手机热点零外设投屏".to_owned()
+                        "无线待机中：开启「车载 5GHz 专网」或连接「共享 Wi-Fi」并开启无线 CarPlay 即可零外设投屏".to_owned()
                     } else {
                         format!(
-                            "无线待机中：请开启「车机自建 5GHz 专属热点」，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占）",
+                            "无线待机中：请开启「车载 5GHz 专网」或连接「共享 Wi-Fi」，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占）",
                             probe.tesla_bt_type
                         )
                     };
@@ -1635,10 +1718,10 @@ impl AppState {
                 }
             } else if prefs.mode == "wireless" {
                 let hint = if probe.native_bluez_supported {
-                    "无线待机中：开启「车机自建 5GHz 专属热点」并点击「开启原车蓝牙零外设无线」即可免开手机热点零外设投屏".to_owned()
+                    "无线待机中：开启「车载 5GHz 专网」或连接「共享 Wi-Fi」并开启无线 CarPlay 即可零外设投屏".to_owned()
                 } else {
                     format!(
-                        "无线待机中：请开启「车机自建 5GHz 专属热点」，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占）",
+                        "无线待机中：请开启「车载 5GHz 专网」或连接「共享 Wi-Fi」，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占）",
                         probe.tesla_bt_type
                     )
                 };
@@ -2543,6 +2626,7 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
                 tesla_bt_type: "unknown".to_owned(),
                 oem_btd_running: false,
                 bluez_dbus_ready: false,
+                bluez_adapter_powered: false,
                 native_bluez_supported: false,
                 native_bluez_active: false,
                 native_bluez_overridden: false,
@@ -2568,6 +2652,12 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         )
     });
 
+    let (prefs_public, has_wifi_passphrase) = {
+        let p = st.prefs.read();
+        (p.redacted_for_api(), !p.wifi_passphrase.is_empty())
+    };
+    let logs_redacted: Vec<String> = st.logs.lock().iter().map(|l| redact_diag_line(l)).collect();
+
     Json(StatusResponse {
         ok: true,
         version: VERSION.to_owned(),
@@ -2576,10 +2666,11 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         connected_transport,
         selftest_running: st.selftest.is_running(),
         airplay_paired: !st.pairings.is_empty(),
+        has_wifi_passphrase,
         mfi: mfi_st,
         qr_portal,
         video: st.sink.stats(),
-        prefs: st.prefs.read().clone(),
+        prefs: prefs_public,
         wireless_probe,
         car_ap,
         lan_relay: st.lan_relay.status(),
@@ -2590,7 +2681,7 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         usb_diagnosis_zh,
         lockdown_paired,
         lockdown_records,
-        logs: st.logs.lock().iter().cloned().collect(),
+        logs: logs_redacted,
     })
 }
 
@@ -2604,38 +2695,60 @@ pub(crate) fn redact_diag_line(line: &str) -> String {
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
     while i < len {
-        // 1. Scrub passphrase= / psk= values (byte-slice compare to stay UTF-8 safe on Chinese logs)
-        let at_key_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        // 1. Scrub passphrase / wifi_passphrase / car_softap_passphrase / psk in both key=val and JSON "key": "val" forms
+        let at_key_boundary = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
         if at_key_boundary {
-            let matched_key = if i + 11 <= len && bytes[i..i + 11].eq_ignore_ascii_case(b"passphrase=") {
-                Some(11)
-            } else if i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"psk=") {
-                Some(4)
-            } else {
-                None
-            };
-            if let Some(klen) = matched_key {
-                out.push_str(&line[i..i + klen]);
-                out.push_str("***");
-                i += klen;
-                if i < len && matches!(bytes[i], b'"' | b'\'') {
-                    let quote = bytes[i];
-                    i += 1;
-                    while i < len && bytes[i] != quote {
-                        i += 1;
-                    }
-                    if i < len && bytes[i] == quote {
-                        i += 1;
-                    }
-                } else {
-                    while i < len
-                        && !bytes[i].is_ascii_whitespace()
-                        && !matches!(bytes[i], b',' | b';' | b')' | b']' | b'"' | b'\'')
-                    {
-                        i += 1;
-                    }
+            let matched_name = [
+                b"car_softap_passphrase".as_slice(),
+                b"wifi_passphrase".as_slice(),
+                b"passphrase".as_slice(),
+                b"psk".as_slice(),
+            ]
+            .into_iter()
+            .find(|k| i + k.len() < len && bytes[i..i + k.len()].eq_ignore_ascii_case(k))
+            .map(|k| k.len());
+            if let Some(klen) = matched_name {
+                let mut sep = i + klen;
+                if sep < len && matches!(bytes[sep], b'"' | b'\'') {
+                    sep += 1;
                 }
-                continue;
+                while sep < len && bytes[sep] == b' ' {
+                    sep += 1;
+                }
+                if sep < len && matches!(bytes[sep], b'=' | b':') {
+                    sep += 1;
+                    while sep < len && bytes[sep] == b' ' {
+                        sep += 1;
+                    }
+                    out.push_str(&line[i..sep]);
+                    if sep < len && matches!(bytes[sep], b'"' | b'\'') {
+                        let quote = bytes[sep];
+                        out.push(quote as char);
+                        out.push_str("***");
+                        out.push(quote as char);
+                        i = sep + 1;
+                        while i < len && bytes[i] != quote {
+                            if bytes[i] == b'\\' && i + 1 < len {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if i < len && bytes[i] == quote {
+                            i += 1;
+                        }
+                    } else {
+                        out.push_str("***");
+                        i = sep;
+                        while i < len
+                            && !bytes[i].is_ascii_whitespace()
+                            && !matches!(bytes[i], b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'')
+                        {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
             }
         }
 
@@ -2946,50 +3059,63 @@ async fn api_mfi_qr_portal(State(st): State<Arc<AppState>>, Json(req): Json<QrTo
 
 async fn api_prefs_update(State(st): State<Arc<AppState>>, Json(mut new_prefs): Json<CarPlayPrefs>) -> Json<serde_json::Value> {
     new_prefs.res_migrated_v106 = true;
-    new_prefs.sanitize();
+    new_prefs.net_mode_migrated_v117 = true;
     let st_bg = st.clone();
-    let prefs_for_bg = new_prefs.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let need_restart = {
+    let returned_prefs = tokio::task::spawn_blocking(move || {
+        let (need_restart, public_prefs) = {
             let mut p = st_bg.prefs.write();
-            let session_changed = p.mode != prefs_for_bg.mode
-                || p.width != prefs_for_bg.width
-                || p.height != prefs_for_bg.height
-                || p.fps != prefs_for_bg.fps
-                || p.width_mm != prefs_for_bg.width_mm
-                || p.hevc != prefs_for_bg.hevc
-                || p.tesla_bt_audio_bypass != prefs_for_bg.tesla_bt_audio_bypass
-                || p.wifi_ssid != prefs_for_bg.wifi_ssid
-                || p.wifi_passphrase != prefs_for_bg.wifi_passphrase
-                || p.iphone_bt_mac != prefs_for_bg.iphone_bt_mac
-                || p.uart_bt_tty != prefs_for_bg.uart_bt_tty
-                || p.upstream_ws_url != prefs_for_bg.upstream_ws_url
-                || p.car_softap_enabled != prefs_for_bg.car_softap_enabled
-                || p.car_softap_ssid != prefs_for_bg.car_softap_ssid
-                || p.car_softap_passphrase != prefs_for_bg.car_softap_passphrase;
-            *p = prefs_for_bg.clone();
+            // Because `/api/status` redacts passphrases to empty strings, preserve stored passphrases
+            // when clients POST back modified `lastStatus.prefs` (use `/api/wifi/channel` with
+            // `clear_passphrase: true` to explicitly clear `wifi_passphrase`).
+            if new_prefs.wifi_passphrase.is_empty() && !p.wifi_passphrase.is_empty() {
+                new_prefs.wifi_passphrase = p.wifi_passphrase.clone();
+            }
+            if new_prefs.car_softap_passphrase.is_empty() && !p.car_softap_passphrase.is_empty() {
+                new_prefs.car_softap_passphrase = p.car_softap_passphrase.clone();
+            }
+            new_prefs.sanitize();
+            let session_changed = p.mode != new_prefs.mode
+                || p.width != new_prefs.width
+                || p.height != new_prefs.height
+                || p.fps != new_prefs.fps
+                || p.width_mm != new_prefs.width_mm
+                || p.hevc != new_prefs.hevc
+                || p.tesla_bt_audio_bypass != new_prefs.tesla_bt_audio_bypass
+                || p.wifi_ssid != new_prefs.wifi_ssid
+                || p.wifi_passphrase != new_prefs.wifi_passphrase
+                || p.iphone_bt_mac != new_prefs.iphone_bt_mac
+                || p.uart_bt_tty != new_prefs.uart_bt_tty
+                || p.upstream_ws_url != new_prefs.upstream_ws_url
+                || p.car_softap_enabled != new_prefs.car_softap_enabled
+                || p.wireless_net_mode != new_prefs.wireless_net_mode
+                || p.car_softap_ssid != new_prefs.car_softap_ssid
+                || p.car_softap_passphrase != new_prefs.car_softap_passphrase;
+            *p = new_prefs.clone();
             p.save(&st_bg.prefs_path);
-            session_changed
+            (session_changed, p.redacted_for_api())
         };
         st_bg.log(format!(
-            "已更新配置: mode={} {}x{}@{}fps fit={} dpi={}mm hevc={} bt_bypass={} car_ap={}",
-            prefs_for_bg.mode,
-            prefs_for_bg.width,
-            prefs_for_bg.height,
-            prefs_for_bg.fps,
-            prefs_for_bg.canvas_fit,
-            prefs_for_bg.width_mm,
-            prefs_for_bg.hevc,
-            prefs_for_bg.tesla_bt_audio_bypass,
-            prefs_for_bg.car_softap_enabled
+            "已更新配置: mode={} {}x{}@{}fps fit={} dpi={}mm hevc={} bt_bypass={} net_mode={} car_ap={}",
+            public_prefs.mode,
+            public_prefs.width,
+            public_prefs.height,
+            public_prefs.fps,
+            public_prefs.canvas_fit,
+            public_prefs.width_mm,
+            public_prefs.hevc,
+            public_prefs.tesla_bt_audio_bypass,
+            public_prefs.wireless_net_mode,
+            public_prefs.car_softap_enabled
         ));
         if need_restart {
             st_bg.restart_supervisors();
         }
         write_heartbeat_and_statusbar(&st_bg);
+        public_prefs
     })
-    .await;
-    Json(serde_json::json!({"ok": true, "prefs": new_prefs}))
+    .await
+    .unwrap_or_else(|_| st.prefs.read().redacted_for_api());
+    Json(serde_json::json!({"ok": true, "prefs": returned_prefs}))
 }
 
 #[derive(Deserialize)]
@@ -3064,6 +3190,7 @@ async fn api_selftest_start(State(st): State<Arc<AppState>>) -> impl IntoRespons
         {
             let mut sup = st_bg.supervisors.lock();
             sup.stop_all();
+            st_bg.has_wireless_bt.store(false, Ordering::Release);
         }
         let st_log = Arc::downgrade(&st_bg);
         let r = st_bg.selftest.start(
@@ -3196,6 +3323,115 @@ struct WifiSoftApReq {
     enable: bool,
 }
 
+#[derive(Deserialize)]
+struct WifiChannelReq {
+    mode: String,
+    #[serde(default)]
+    wifi_ssid: Option<String>,
+    #[serde(default)]
+    wifi_passphrase: Option<String>,
+    #[serde(default)]
+    clear_passphrase: Option<bool>,
+}
+
+async fn api_wifi_channel(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<WifiChannelReq>,
+) -> impl IntoResponse {
+    let channel = req.mode.trim().to_ascii_lowercase();
+    if channel != "car_ap" && channel != "shared_wifi" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "无效的无线网络通道（仅支持 car_ap 或 shared_wifi）"
+            })),
+        );
+    }
+    let st_bg = st.clone();
+    match tokio::task::spawn_blocking(move || {
+        let (want_ap, is_wired_only, ap_ssid, ap_pass) = {
+            let mut p = st_bg.prefs.write();
+            p.wireless_net_mode = channel.clone();
+            p.net_mode_migrated_v117 = true;
+            if let Some(ssid) = req.wifi_ssid {
+                p.wifi_ssid = ssid.trim().to_owned();
+            }
+            if req.clear_passphrase == Some(true) {
+                p.wifi_passphrase.clear();
+            } else if let Some(pw) = req.wifi_passphrase {
+                p.wifi_passphrase = pw;
+            }
+            let wired_only = p.mode == "wired";
+            p.car_softap_enabled = !wired_only && channel == "car_ap";
+            p.sanitize();
+            p.save(&st_bg.prefs_path);
+            (
+                p.car_softap_enabled,
+                wired_only,
+                p.car_softap_ssid.clone(),
+                p.car_softap_passphrase.clone(),
+            )
+        };
+
+        let msg = if channel == "shared_wifi" {
+            st_bg.car_ap.stop();
+            let probe = probe_tesla_wireless();
+            let ssid_note = probe
+                .wlan_ssid
+                .as_deref()
+                .map(|s| format!("（当前车机 Wi-Fi「{s}」）"))
+                .unwrap_or_else(|| "（请在车机右上角连接共享 Wi-Fi / 热点）".to_owned());
+            st_bg.log(format!("[无线通道] 已切换为共享 Wi-Fi 模式{ssid_note}"));
+            format!("已切换为共享 Wi-Fi 模式{ssid_note}")
+        } else if is_wired_only {
+            st_bg.log("[无线通道] 已设为车载 5GHz 专网（开启无线 CarPlay 后生效）");
+            "已设为车载 5GHz 专网（开启无线 CarPlay 后生效）".to_owned()
+        } else if want_ap && is_softap_supported() {
+            match st_bg.car_ap.ensure_started(&ap_ssid, &ap_pass) {
+                Ok(ap_st) => {
+                    let m = format!(
+                        "已切换为车载 {} 专网「{}」(Ch {} · {})，手机保持 5G 流量上网",
+                        ap_st.band, ap_st.ssid, ap_st.channel, ap_st.ipv4
+                    );
+                    st_bg.log(format!("[无线通道] {m}"));
+                    m
+                }
+                Err(e) => {
+                    st_bg.log(format!("[无线通道] 车载专网拉起失败（已回退车机 Wi-Fi）: {e}"));
+                    format!("车载专网拉起失败（已回退车机 Wi-Fi）：{e}")
+                }
+            }
+        } else {
+            st_bg.log("[无线通道] 已设为车载 5GHz 专网（当前环境不支持 phy0 AP，将自动使用车机 Wi-Fi）");
+            "已设为车载 5GHz 专网（当前硬件不支持虚拟热点，已回退车机 Wi-Fi）".to_owned()
+        };
+
+        st_bg.refresh_wireless_or_all();
+        write_heartbeat_and_statusbar(&st_bg);
+        let probe = probe_tesla_wireless();
+        let car_ap = st_bg.car_ap.status();
+        (msg, car_ap, probe, channel)
+    })
+    .await
+    {
+        Ok((msg, car_ap, probe, channel)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "wireless_net_mode": channel,
+                "message": msg,
+                "car_ap": car_ap,
+                "wireless_probe": probe
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        ),
+    }
+}
+
 async fn api_wifi_softap(
     State(st): State<Arc<AppState>>,
     Json(req): Json<WifiSoftApReq>,
@@ -3206,6 +3442,8 @@ async fn api_wifi_softap(
         match tokio::task::spawn_blocking(move || {
             let (ssid, passphrase) = {
                 let mut p = st_bg.prefs.write();
+                p.wireless_net_mode = "car_ap".to_owned();
+                p.net_mode_migrated_v117 = true;
                 p.car_softap_enabled = true;
                 p.sanitize();
                 p.save(&st_bg.prefs_path);
@@ -3247,20 +3485,22 @@ async fn api_wifi_softap(
         let car_ap = tokio::task::spawn_blocking(move || {
             {
                 let mut p = st_bg.prefs.write();
+                p.wireless_net_mode = "shared_wifi".to_owned();
+                p.net_mode_migrated_v117 = true;
                 p.car_softap_enabled = false;
                 p.sanitize();
                 p.save(&st_bg.prefs_path);
             }
-            st_bg.log("[车载热点] 正在关闭车机自建虚拟热点 (ve-cp0)...");
+            st_bg.log("[车载热点] 正在关闭车机自建虚拟热点 (ve-cp0) 并切入共享 Wi-Fi 模式...");
             st_bg.car_ap.stop();
             st_bg.restart_wireless_only();
-            let msg = "已关闭车机自建虚拟热点，无线通道已切回车机 Wi-Fi 路径";
+            let msg = "已关闭车机自建虚拟热点，无线通道已切回共享 Wi-Fi 模式";
             st_bg.log(format!("[车载热点] {msg}"));
             st_bg.car_ap.status()
         })
         .await
         .unwrap_or_else(|_| CarSoftApStatus::idle());
-        let msg = "已关闭车机自建虚拟热点，无线通道已切回车机 Wi-Fi 路径";
+        let msg = "已关闭车机自建虚拟热点，无线通道已切回共享 Wi-Fi 模式";
         (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "message": msg, "car_ap": car_ap})),
@@ -3297,25 +3537,36 @@ async fn api_wireless_toggle(
         let _toggle_guard = WirelessToggleGuard(st_bg.clone());
         let prev_prefs = st_bg.prefs.read().clone();
         if enable {
-            let (ssid, passphrase) = {
+            let (use_car_ap, ssid, passphrase) = {
                 let mut p = st_bg.prefs.write();
+                let want_ap = p.wireless_net_mode != "shared_wifi";
                 p.mode = "auto".to_owned();
-                p.car_softap_enabled = true;
+                p.car_softap_enabled = want_ap;
                 p.sanitize();
                 p.save(&st_bg.prefs_path);
-                (p.car_softap_ssid.clone(), p.car_softap_passphrase.clone())
+                (want_ap, p.car_softap_ssid.clone(), p.car_softap_passphrase.clone())
             };
             let mut ap_note = String::new();
-            if is_softap_supported() {
-                match st_bg.car_ap.ensure_started(&ssid, &passphrase) {
-                    Ok(ap_st) => {
-                        ap_note = format!("车载 {} 专网「{}」已开启", ap_st.band, ap_st.ssid);
-                        st_bg.log(format!("[无线一体开关] {ap_note}"));
-                    }
-                    Err(e) => {
-                        st_bg.log(format!("[无线一体开关] 车载热点拉起失败（已回退车机 Wi-Fi）: {e}"));
+            if use_car_ap {
+                if is_softap_supported() {
+                    match st_bg.car_ap.ensure_started(&ssid, &passphrase) {
+                        Ok(ap_st) => {
+                            ap_note = format!("车载 {} 专网「{}」已开启", ap_st.band, ap_st.ssid);
+                            st_bg.log(format!("[无线一体开关] {ap_note}"));
+                        }
+                        Err(e) => {
+                            st_bg.log(format!("[无线一体开关] 车载热点拉起失败（已回退共享 Wi-Fi）: {e}"));
+                        }
                     }
                 }
+            } else {
+                st_bg.car_ap.stop();
+                let p_now = probe_tesla_wireless();
+                ap_note = match p_now.wlan_ssid.as_deref() {
+                    Some(s) => format!("共享 Wi-Fi「{s}」"),
+                    None => "共享 Wi-Fi（请确认车机已连接热点）".to_owned(),
+                };
+                st_bg.log(format!("[无线一体开关] 已启用{ap_note}无线通道"));
             }
             let probe = probe_tesla_wireless();
             if probe.native_bluez_supported && !probe.native_bluez_active {
@@ -3367,14 +3618,17 @@ async fn api_wireless_toggle(
                 }
             } else if ap_note.is_empty() {
                 "无线 CarPlay 自动连接已开启".to_owned()
-            } else {
+            } else if use_car_ap {
                 format!("无线 CarPlay 已开启（{ap_note}，手机保持 5G 上网）")
+            } else {
+                format!("无线 CarPlay 已开启（{ap_note}）")
             };
             (
                 StatusCode::OK,
                 serde_json::json!({
                     "ok": true,
                     "wireless_enabled": true,
+                    "wireless_net_mode": if use_car_ap { "car_ap" } else { "shared_wifi" },
                     "message": msg
                 }),
             )
@@ -3384,12 +3638,13 @@ async fn api_wireless_toggle(
                 p.mode = "wired".to_owned();
                 p.car_softap_enabled = false;
                 p.native_bluez_mode = false;
+                // Deliberately preserve `p.wireless_net_mode` so re-enabling remembers shared_wifi vs car_ap
                 p.save(&st_bg.prefs_path);
             }
             st_bg.car_ap.stop();
             let probe = probe_tesla_wireless();
             let mut bt_restore_err: Option<String> = None;
-            if probe.native_bluez_active {
+            if probe.native_bluez_active || probe.native_bluez_overridden {
                 st_bg.log("[无线一体开关] 正在关闭无线 CarPlay 并恢复特斯拉原厂蓝牙栈...");
                 match set_native_bluez_mode(false) {
                     Ok(msg) => st_bg.log(format!("[无线一体开关] {msg}")),
@@ -3705,11 +3960,131 @@ async fn serve_multi_netns(app: Router, mut rx: mpsc::Receiver<(tokio::net::TcpS
     }
 }
 
+fn clock_ms(clock_id: libc::clockid_t) -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(clock_id, &mut ts) } == 0 && ts.tv_sec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+    } else {
+        0
+    }
+}
+
+fn read_marker_sig(path: &Path) -> Option<(u128, String)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let content = fs::read_to_string(path).unwrap_or_default();
+    Some((mtime, content.trim().to_owned()))
+}
+
+pub(crate) struct S3ResumeDetector {
+    s3_marker_path: PathBuf,
+    bt_woke_path: PathBuf,
+    last_s3_sig: Option<(u128, String)>,
+    last_bt_woke_sig: Option<(u128, String)>,
+    last_suspend_gap_ms: u64,
+    last_triggered_at: Option<Instant>,
+    debounce_window: Duration,
+}
+
+impl S3ResumeDetector {
+    pub(crate) fn new(s3_marker_path: PathBuf, bt_woke_path: PathBuf, initial_gap_ms: u64) -> Self {
+        let last_s3_sig = read_marker_sig(&s3_marker_path);
+        let last_bt_woke_sig = read_marker_sig(&bt_woke_path);
+        Self {
+            s3_marker_path,
+            bt_woke_path,
+            last_s3_sig,
+            last_bt_woke_sig,
+            last_suspend_gap_ms: initial_gap_ms,
+            last_triggered_at: None,
+            debounce_window: Duration::from_secs(25),
+        }
+    }
+
+    pub(crate) fn new_system() -> Self {
+        let gap = clock_ms(libc::CLOCK_BOOTTIME).saturating_sub(clock_ms(libc::CLOCK_MONOTONIC));
+        Self::new(
+            PathBuf::from(format!("{SVC_RUN_DIR}/s3_resume")),
+            PathBuf::from(format!("{SVC_RUN_DIR}/bt_woke")),
+            gap,
+        )
+    }
+
+    /// Snapshots current marker files & clock gap after recovery finishes so follow-up waves
+    /// (`bt_woke` written by `cli_bt_post_wake`, PlaidBox `fast`/`net`/`modem` waves) do not re-trigger teardown.
+    pub(crate) fn acknowledge_after_recovery(&mut self) {
+        self.last_s3_sig = read_marker_sig(&self.s3_marker_path);
+        self.last_bt_woke_sig = read_marker_sig(&self.bt_woke_path);
+        self.last_suspend_gap_ms =
+            clock_ms(libc::CLOCK_BOOTTIME).saturating_sub(clock_ms(libc::CLOCK_MONOTONIC));
+        self.last_triggered_at = Some(Instant::now());
+    }
+
+    pub(crate) fn poll_with_gap_at(&mut self, cur_gap_ms: u64, now: Instant) -> Option<String> {
+        let mut reasons = Vec::new();
+        if cur_gap_ms.saturating_sub(self.last_suspend_gap_ms) >= 2_000 {
+            let jumped_secs = cur_gap_ms.saturating_sub(self.last_suspend_gap_ms) / 1_000;
+            reasons.push(format!("内核 S3 休眠时钟跳变 +{jumped_secs}s"));
+        }
+        self.last_suspend_gap_ms = cur_gap_ms;
+
+        let cur_s3 = read_marker_sig(&self.s3_marker_path);
+        if cur_s3.is_some() && cur_s3 != self.last_s3_sig {
+            self.last_s3_sig = cur_s3;
+            reasons.push("PlaidBox s3_resume 信号".to_owned());
+        }
+
+        let cur_woke = read_marker_sig(&self.bt_woke_path);
+        if cur_woke.is_some() && cur_woke != self.last_bt_woke_sig {
+            self.last_bt_woke_sig = cur_woke;
+            reasons.push("bt-power wake 钩子信号".to_owned());
+        }
+
+        if reasons.is_empty() {
+            return None;
+        }
+        // Coalesce multi-wave post-wake signals (CLOCK_BOOTTIME + fast/net/modem s3_resume + bt_woke)
+        // within a 25s window into a single non-disruptive recovery.
+        if let Some(prev) = self.last_triggered_at {
+            if now.saturating_duration_since(prev) < self.debounce_window {
+                return None;
+            }
+        }
+        self.last_triggered_at = Some(now);
+        Some(reasons.join(" + "))
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<String> {
+        let cur_gap_ms = clock_ms(libc::CLOCK_BOOTTIME).saturating_sub(clock_ms(libc::CLOCK_MONOTONIC));
+        self.poll_with_gap_at(cur_gap_ms, Instant::now())
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{VERSION}");
         return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--bt-pre-off") {
+        let reason = args.get(pos + 1).map(String::as_str).unwrap_or("off");
+        std::process::exit(cli_bt_pre_off(reason));
+    }
+    if args.iter().any(|a| a == "--bt-post-wake") {
+        std::process::exit(cli_bt_post_wake());
+    }
+    if args.iter().any(|a| a == "--bt-rollback") {
+        std::process::exit(cli_bt_rollback());
     }
     if args.iter().any(|a| a == "--self-test") {
         match run_cli_selftest() {
@@ -3792,6 +4167,7 @@ async fn async_main() {
         selftest: LiveSelfTest::new(),
         supervisor_op_lock: Mutex::new(()),
         supervisors: Mutex::new(RunningSupervisors::empty()),
+        has_wireless_bt: AtomicBool::new(false),
         identity,
         pairings,
         host_ids_path,
@@ -3827,13 +4203,19 @@ async fn async_main() {
     // Restore user's native BlueZ zero-dongle mode after reboot if persisted in prefs.json
     if state.prefs.read().native_bluez_mode {
         let probe_boot = tokio::task::spawn_blocking(probe_tesla_wireless).await.ok();
-        if probe_boot.as_ref().is_some_and(|p| p.native_bluez_supported && !p.native_bluez_active) {
+        if probe_boot.as_ref().is_some_and(|p| {
+            p.native_bluez_supported
+                && (!p.native_bluez_active || !p.bluez_dbus_ready || !p.bluez_adapter_powered)
+        }) {
             state.log("[原车蓝牙] 检测到已开启「原车蓝牙零外设无线模式」，启动时自动恢复内置 BlueZ...");
             match tokio::task::spawn_blocking(|| set_native_bluez_mode(true)).await {
                 Ok(Ok(msg)) => state.log(format!("[原车蓝牙] {msg}")),
                 Ok(Err(e)) => state.log(format!("[原车蓝牙] 自动恢复失败: {e}")),
                 Err(e) => state.log(format!("[原车蓝牙] 自动恢复异常: {e}")),
             }
+        } else if probe_boot.as_ref().is_some_and(|p| p.native_bluez_active) {
+            // Ensure v1.0.17 bt-power-mcu / bt-power-tcu S3 hooks are staged even when upgrading live
+            let _ = tokio::task::spawn_blocking(|| set_native_bluez_mode(true)).await;
         }
     }
     let st_boot = state.clone();
@@ -3843,13 +4225,14 @@ async fn async_main() {
     })
     .await;
 
-    // Heartbeat, statusbar capsule & dynamic Wi-Fi hotspot / native BlueZ watcher loop
+    // Heartbeat, statusbar capsule, S3 resume self-healing & dynamic Wi-Fi / native BlueZ watcher loop
     let st_hb = state.clone();
     tokio::spawn(async move {
         let mut last_native_bt_retry: Option<Instant> = None;
         let mut last_car_ap_retry: Option<Instant> = None;
+        let mut s3_detector = S3ResumeDetector::new_system();
         loop {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
             let st_tick = st_hb.clone();
             let apple_usb_present = tokio::task::spawn_blocking(move || {
                 write_heartbeat_and_statusbar(&st_tick);
@@ -3860,6 +4243,70 @@ async fn async_main() {
 
             // Auto-expire stale wired bring-up if USB was silently unplugged beyond grace window
             st_hb.phase_state.write().expire_stale_wired_bringup(apple_usb_present);
+
+            if is_s3_suspend_in_progress() {
+                continue;
+            }
+
+            if let Some(s3_reason) = s3_detector.poll() {
+                st_hb.log(format!(
+                    "[S3 唤醒恢复] 检测到车机休眠唤醒 ({s3_reason})，正在自检并恢复蓝牙、热点与 USB 通道..."
+                ));
+                last_native_bt_retry = None;
+                last_car_ap_retry = None;
+                let st_rec = st_hb.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if Path::new("/var/etc/usb_power_disabled").exists() {
+                        let _ = fs::remove_file("/var/etc/usb_power_disabled");
+                    }
+                    if Path::new("/usr/bin/usb-power").exists() {
+                        let _ = run_usb_power_bounded("on", Duration::from_secs(2));
+                        let _ = run_usb_power_bounded("boost", Duration::from_secs(2));
+                    }
+                    // Wait for Tesla's `40-bluetooth resume` -> `bt-power wake` to finish first
+                    wait_bt_power_unlocked(Duration::from_secs(20));
+
+                    // Never tear down an already-reconnected CarPlay session
+                    if st_rec.phase_state.read().connected_transport() != "none" {
+                        st_rec.log("[S3 唤醒恢复] 检测到 CarPlay 会话已在线，跳过破坏性重建");
+                        return;
+                    }
+
+                    let (mode, want_bt, want_ap, ap_ssid, ap_pass) = {
+                        let p = st_rec.prefs.read();
+                        (
+                            p.mode.clone(),
+                            p.native_bluez_mode,
+                            p.car_softap_enabled,
+                            p.car_softap_ssid.clone(),
+                            p.car_softap_passphrase.clone(),
+                        )
+                    };
+                    if want_bt {
+                        match heal_native_bluez_after_s3() {
+                            Ok(msg) => st_rec.log(format!("[S3 唤醒恢复] {msg}")),
+                            Err(e) => st_rec.log(format!("[S3 唤醒恢复 警告] 原车蓝牙自愈失败: {e}")),
+                        }
+                    }
+                    if st_rec.phase_state.read().connected_transport() == "none" {
+                        if (mode == "auto" || mode == "wireless") && want_ap && is_softap_supported() {
+                            st_rec.car_ap.stop();
+                            match st_rec.car_ap.ensure_started(&ap_ssid, &ap_pass) {
+                                Ok(ap_st) => st_rec.log(format!(
+                                    "[S3 唤醒恢复] 已重建车载 {} 专网「{}」(Ch {} · {})",
+                                    ap_st.band, ap_st.ssid, ap_st.channel, ap_st.ipv4
+                                )),
+                                Err(e) => st_rec.log(format!("[S3 唤醒恢复 警告] 车载专网重建失败: {e}")),
+                            }
+                        }
+                        st_rec.refresh_wireless_or_all();
+                    }
+                    write_heartbeat_and_statusbar(&st_rec);
+                })
+                .await;
+                s3_detector.acknowledge_after_recovery();
+                continue;
+            }
 
             let (mode, want_native_bt, want_car_ap, ap_ssid, ap_pass) = {
                 let p = st_hb.prefs.read();
@@ -3893,11 +4340,7 @@ async fn async_main() {
                 let Ok((probe_now, car_ap_active, cur_wlan_ip)) = tokio::task::spawn_blocking(move || {
                     let probe = probe_tesla_wireless();
                     let ap_active = st_probe.car_ap.status().active;
-                    let (_, wlan_ip) = if ap_active {
-                        (None, None)
-                    } else {
-                        bt_tesla::detect_wlan_interface()
-                    };
+                    let (_, wlan_ip) = bt_tesla::detect_wlan_interface();
                     (probe, ap_active, wlan_ip)
                 })
                 .await
@@ -3931,16 +4374,23 @@ async fn async_main() {
                         }
                     }
                 }
-                if want_native_bt && probe_now.native_bluez_supported && !probe_now.native_bluez_active {
+                let native_bt_unhealthy = !probe_now.native_bluez_active
+                    || !probe_now.bluez_dbus_ready
+                    || !probe_now.bluez_adapter_powered;
+                if want_native_bt && probe_now.native_bluez_supported && native_bt_unhealthy {
                     let due = last_native_bt_retry
-                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .map(|t| t.elapsed() >= Duration::from_secs(25))
                         .unwrap_or(true);
                     if due {
                         last_native_bt_retry = Some(Instant::now());
-                        st_hb.log("[原车蓝牙] 检测到原车蓝牙退出 BlueZ 模式，正在自动恢复零外设无线通道...");
+                        st_hb.log("[原车蓝牙] 检测到原车蓝牙离线或未上电，正在自动恢复零外设无线通道...");
                         let st_bg = st_hb.clone();
                         if let Ok(Ok(msg)) = tokio::task::spawn_blocking(move || {
-                            let msg = set_native_bluez_mode(true)?;
+                            if probe_now.bluez_dbus_ready && ensure_bluez_adapter_powered_sync() {
+                                st_bg.restart_wireless_only();
+                                return Ok::<String, String>("已重新点亮原车 BlueZ 蓝牙适配器".to_owned());
+                            }
+                            let msg = heal_native_bluez_after_s3()?;
                             st_bg.log(format!("[原车蓝牙] {msg}"));
                             st_bg.restart_wireless_only();
                             Ok::<String, String>(msg)
@@ -3971,7 +4421,7 @@ async fn async_main() {
                 }
                 let need_start_bt_wireless = probe_now.bluez_dbus_ready
                     && (car_ap_active || probe_now.wlan_ssid.is_some() || !st_hb.prefs.read().wifi_ssid.trim().is_empty())
-                    && !st_hb.supervisors.lock().has_wireless_bt();
+                    && !st_hb.has_wireless_bt.load(Ordering::Acquire);
                 if need_start_bt_wireless {
                     st_hb.log("[无线] 检测到 BlueZ 蓝牙与热点均已就绪，自动启动无线 CarPlay 引导...");
                     let st_bg = st_hb.clone();
@@ -4014,6 +4464,7 @@ async fn async_main() {
         .route("/api/bt/status", get(api_bt_status))
         .route("/api/bt/enable", post(api_bt_enable))
         .route("/api/bt/native-mode", post(api_bt_native_mode))
+        .route("/api/wifi/channel", post(api_wifi_channel))
         .route("/api/wifi/softap", post(api_wifi_softap))
         .route("/api/wireless/toggle", post(api_wireless_toggle))
         .route("/api/bt/scan", post(api_bt_scan))
