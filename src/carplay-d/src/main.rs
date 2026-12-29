@@ -1,4 +1,4 @@
-//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.17)
+//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.18)
 //!
 //! Pure-Rust, zero-dongle, offline-MFi wired USB (`nusb` + `smoltcp` NCM) & wireless
 //! (`zbus` BlueZ + `wlan0` mDNS AirPlay + LAN upstream relay) CarPlay engine for Tesla INFOZ.
@@ -1872,45 +1872,59 @@ impl AirPlaySessionListener for DaemonLanAirPlayListener {
     }
 }
 
+fn run_fw_cmd_quiet(bin: &str, args: &[&str]) -> bool {
+    std::process::Command::new(bin)
+        .arg("-w")
+        .arg("2")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn set_wireless_firewall(open: bool) {
     for bin in ["iptables", "ip6tables"] {
+        if bin == "ip6tables" && !std::path::Path::new("/proc/net/ip6_tables_names").exists() {
+            continue;
+        }
         for iface_pat in ["wlan+", "ve-cp+"] {
             for _ in 0..4 {
-                let ok = std::process::Command::new(bin)
-                    .args(["-D", "INPUT", "-i", iface_pat, "-j", "CARPLAY_WLAN_IN"])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !ok {
+                if !run_fw_cmd_quiet(bin, &["-D", "INPUT", "-i", iface_pat, "-j", "CARPLAY_WLAN_IN"]) {
                     break;
                 }
             }
         }
-        let _ = std::process::Command::new(bin).args(["-F", "CARPLAY_WLAN_IN"]).status();
-        let _ = std::process::Command::new(bin).args(["-X", "CARPLAY_WLAN_IN"]).status();
+        let _ = run_fw_cmd_quiet(bin, &["-F", "CARPLAY_WLAN_IN"]);
+        let _ = run_fw_cmd_quiet(bin, &["-X", "CARPLAY_WLAN_IN"]);
         if open {
-            let _ = std::process::Command::new(bin).args(["-N", "CARPLAY_WLAN_IN"]).status();
+            let _ = run_fw_cmd_quiet(bin, &["-N", "CARPLAY_WLAN_IN"]);
             if bin == "iptables" {
-                let _ = std::process::Command::new(bin)
-                    .args(["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "67", "-j", "ACCEPT"])
-                    .status();
+                let _ = run_fw_cmd_quiet(
+                    bin,
+                    &["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "67", "-j", "ACCEPT"],
+                );
             }
-            let _ = std::process::Command::new(bin)
-                .args(["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "5353", "-j", "ACCEPT"])
-                .status();
-            let _ = std::process::Command::new(bin)
-                .args(["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "7000:7020", "-j", "ACCEPT"])
-                .status();
-            let _ = std::process::Command::new(bin)
-                .args(["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "32768:65535", "-j", "ACCEPT"])
-                .status();
-            let _ = std::process::Command::new(bin)
-                .args(["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "32768:65535", "-j", "ACCEPT"])
-                .status();
+            let _ = run_fw_cmd_quiet(
+                bin,
+                &["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "5353", "-j", "ACCEPT"],
+            );
+            let _ = run_fw_cmd_quiet(
+                bin,
+                &["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "7000:7020", "-j", "ACCEPT"],
+            );
+            let _ = run_fw_cmd_quiet(
+                bin,
+                &["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "32768:65535", "-j", "ACCEPT"],
+            );
+            let _ = run_fw_cmd_quiet(
+                bin,
+                &["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "32768:65535", "-j", "ACCEPT"],
+            );
             for iface_pat in ["wlan+", "ve-cp+"] {
-                let _ = std::process::Command::new(bin)
-                    .args(["-I", "INPUT", "1", "-i", iface_pat, "-j", "CARPLAY_WLAN_IN"])
-                    .status();
+                let _ = run_fw_cmd_quiet(bin, &["-I", "INPUT", "1", "-i", iface_pat, "-j", "CARPLAY_WLAN_IN"]);
             }
         }
     }

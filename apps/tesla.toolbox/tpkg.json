@@ -15,9 +15,10 @@
     "title": "工程工具箱 · 车主 SSH 服务",
     "subtitle_on": "车主独立 SSH 运行中 (:2222)",
     "subtitle_off": "车主 SSH 服务已停止",
-    "default_enabled": true
+    "default_enabled": true,
+    "keep_service_on_switch_off": true
   },
-  "version": "1.2.1",
+  "version": "1.2.2",
   "min_store_version": "2.8.0",
   "glyph": "TB",
   "color": "linear-gradient(135deg,#e11d48,#2563eb)",
@@ -58,5 +59,5 @@
       "portrait"
     ]
   },
-  "changelog": "v1.2.1 修复实车 /opt/games/usr (noexec) 分区下手机扫码工作台 toolbox-paird 启动失败的问题（自动暂存至 /run/appstore 可执行内存盘运行），过滤蜂窝网卡 wwan0 CGNAT 地址并优先展示热点/ZeroTier/Tailscale 扫码地址，同时优化二维码锐利边缘与错误提示。"
+  "changelog": "v1.2.2 隔离顶栏「车主 SSH」快捷开关与工具箱后台守护（关闭 SSH 不再误停自定义工坊后台任务、密码挂载与 OTA 拦截），并优化 stop_pair_daemon 与 iptables 规则清理逻辑，将 Intel Atom (ice/mrb) 平台 on-stop 耗时从 >5 秒降至 <50ms。"
 }

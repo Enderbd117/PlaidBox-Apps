@@ -596,7 +596,10 @@ fn set_qr_firewall(open: bool) {
     let port_s = QR_PORTAL_PORT.to_string();
     for _ in 0..4 {
         let ok = std::process::Command::new("iptables")
-            .args(["-D", "INPUT", "-p", "tcp", "--dport", &port_s, "-j", "ACCEPT"])
+            .args(["-w", "2", "-D", "INPUT", "-p", "tcp", "--dport", &port_s, "-j", "ACCEPT"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -606,7 +609,10 @@ fn set_qr_firewall(open: bool) {
     }
     if open {
         let _ = std::process::Command::new("iptables")
-            .args(["-I", "INPUT", "1", "-p", "tcp", "--dport", &port_s, "-j", "ACCEPT"])
+            .args(["-w", "2", "-I", "INPUT", "1", "-p", "tcp", "--dport", &port_s, "-j", "ACCEPT"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
 }

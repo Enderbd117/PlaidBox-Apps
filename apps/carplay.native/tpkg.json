@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.17",
+  "version": "1.0.18",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#3e6ae1,#1d4ed8)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.17 彻底修复 v1.0.16 共享 Wi-Fi 无线通道回归与车机 S3 休眠后蓝牙无法恢复的问题（#5）：① 在设置弹窗新增「无线网络通道」切换（车载 5GHz 专网 / 共享 Wi-Fi 连热点），持久化记录通道偏好（关闭再重开无线不再强行覆写为车载热点），支持自动读取车机 ConnMan 已保存热点密码及手动指定 SSID/密码，并严格脱敏 /api/status 与 /api/diag 中的密码与日志；② 根治车机 S3 休眠/唤醒丢蓝牙且必须重启车机的死锁：内存无损增强 bt-power-mcu 与 bt-power-tcu 钩子，休眠断电前先停齐 BlueZ/btd 消费端并带电执行 HCIDEVDOWN 卸载 HCI，唤醒后按 QCA6595 固件加载时序（qca_setup 2.2s）安全拉起 bluetoothd、Adapter1 上电、obexd/btd-helper 与 btd/qtcar-bluetooth，并防止 2025 固件误入 stack-lgit；③ 新增基于 CLOCK_MONOTONIC 休眠标志与 CLOCK_BOOTTIME/s3_resume/bt_woke 防抖合一唤醒自愈机制（休眠数小时不早过期、不打断已重连会话），卸载/禁用时彻底清理内存挂载。",
+  "changelog": "v1.0.18 修复无线防火墙清理在无 ip6_tables 内核模块的车机（如 mrb/ice）上刷屏 modprobe 与 CARPLAY_WLAN_IN 报错噪音的问题：iptables/ip6tables 统一增加 -w 2 锁等待并静默 stdio，无 ip6_tables 时提前跳过避免重复触发 modprobe；完整保留 v1.0.17 共享 Wi-Fi 双通道切换与 S3 休眠唤醒蓝牙自愈。",
   "compatibility": {
     "platforms": [
       "infoz"

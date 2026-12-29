@@ -1089,10 +1089,10 @@ fn selftest_s3_resume_detector() -> Result<(), String> {
 /// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`),
 /// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict, corrupt pairrecord
 /// self-heal, wired-priority phase arbitration, media sink reset, diag redaction,
-/// shared Wi-Fi prefs, S3 Bluetooth hooks, and `1.0.17` version invariants.
+/// shared Wi-Fi prefs, S3 Bluetooth hooks, and `1.0.18` version invariants.
 pub fn run_cli_selftest() -> Result<String, String> {
-    if VERSION != "1.0.17" {
-        return Err(format!("expected carplay-d VERSION 1.0.17, got {VERSION}"));
+    if VERSION != "1.0.18" {
+        return Err(format!("expected carplay-d VERSION 1.0.18, got {VERSION}"));
     }
     selftest_diag_redaction().map_err(|e| format!("diag redaction selftest failed: {e}"))?;
     selftest_pair_records().map_err(|e| format!("pairrecord selftest failed: {e}"))?;
@@ -1116,8 +1116,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_is_1_0_17() {
-        assert_eq!(VERSION, "1.0.17");
+    fn version_is_1_0_18() {
+        assert_eq!(VERSION, "1.0.18");
     }
 
     #[test]

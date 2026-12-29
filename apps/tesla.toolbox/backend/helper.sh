@@ -379,6 +379,13 @@ apply_shadow_overlay() {
 clear_fw_rules() {
     local port="${1:-2222}"
     command -v iptables >/dev/null 2>&1 || return 0
+    local cur_in=""
+    if cur_in="$(iptables -w 2 -S INPUT 2>/dev/null)"; then
+        case "$cur_in" in
+            *"--dport ${port} "*|*"--dport ${port}"$'\n'*|*"--dport ${port}") ;;
+            *) return 0 ;;
+        esac
+    fi
     local i
     for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
     for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -i wlan+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
@@ -1712,6 +1719,13 @@ reconcile_custom_cards() {
 
 clear_pair_fw_rules() {
     command -v iptables >/dev/null 2>&1 || return 0
+    local cur_in=""
+    if cur_in="$(iptables -w 2 -S INPUT 2>/dev/null)"; then
+        case "$cur_in" in
+            *"--dport ${PAIR_PORT} "*|*"--dport ${PAIR_PORT}"$'\n'*|*"--dport ${PAIR_PORT}") ;;
+            *) return 0 ;;
+        esac
+    fi
     local iface i
     for iface in wlan+ ve-+ ap+ uap+ zt+ tailscale+ usb+ lo; do
         for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -i "$iface" -p tcp --dport "$PAIR_PORT" -j ACCEPT 2>/dev/null || break; done
@@ -1771,20 +1785,11 @@ stop_pair_daemon() {
             kill -9 "$pid" 2>/dev/null || true
         fi
     fi
-    local p opid cmdline
-    for p in /proc/[0-9]*; do
-        [ -r "$p/cmdline" ] || continue
-        opid="${p#/proc/}"
-        [ "$opid" = "$$" ] && continue
-        cmdline="$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)"
-        case "$cmdline" in
-            *"$RUN_PAIR_BIN"*|*"toolbox-paird --port $PAIR_PORT"*)
-                kill "$opid" 2>/dev/null || true
-                sleep 0.1
-                kill -9 "$opid" 2>/dev/null || true
-                ;;
-        esac
-    done
+    if pgrep -x toolbox-paird >/dev/null 2>&1; then
+        pkill -TERM -x toolbox-paird 2>/dev/null || true
+        sleep 0.1
+        pkill -KILL -x toolbox-paird 2>/dev/null || true
+    fi
     rm -f "$PAIR_PID_FILE" "$PAIR_TOKEN_FILE" "$PAIR_EXP_FILE"
     clear_pair_fw_rules
 }
