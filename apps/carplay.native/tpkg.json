@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.19",
+  "version": "1.0.20",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#3e6ae1,#1d4ed8)",
   "permission_level": "L4",
@@ -36,10 +36,11 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.19 全面升级无线 CarPlay 蓝牙直连与设备管理：1）向 BlueZ 注册 CarPlay 车机服务 (d31fbf50-...) 与 Accessory iAP2 RFCOMM 服务端 (decacaff) + Car Audio 广播类 + 自动 SSP 配对代理，待机页直接广播至 iPhone「设置 → 通用 → CarPlay 车载 → 其他汽车」，手机可直接点击配对秒连（无需先插线）；2）待机页与设置新增一键「恢复原车蓝牙」按钮，随时恢复原厂蓝牙栈连接之前配对的原车旧设备；3）设置页新增「已配对手机管理」，支持查看所有已配对/附近 iPhone 并一键连接、断开或忽略设备。",
+  "changelog": "v1.0.20 全面修复多车型无线/有线兼容性与驻车 CPU 占用：1）修复 2026.26.300.12 等固件无线网卡动态编号（如 phy95）被硬编码 phy0 拦住导致 5GHz 专网卡“正在准备”的问题，无内置射频车型（如 Model Y L）自动回退共享 Wi-Fi 并清晰提示；2）加固 iOS 26/27 有线 Lockdown Pair 握手（1400B 分片避开 USB 512B ZLP 边界、20s 密码确认窗口不提前断流、request_pair 后自动 StartSession/ValidatePair 核验与经典 Pair 回退）；3）优化无 iPhone 接入时的 USB 空载轮询，显著降低 Intel Atom 车机驻车 CPU 占用；4）优化 Intel 博通 (bcm) 蓝牙车型的有线/CSR8510 引导提示。",
   "compatibility": {
     "platforms": [
-      "infoz"
+      "infoz",
+      "ice"
     ],
     "cpuid_dispatched_elf": true,
     "fw_min": "2024.14",

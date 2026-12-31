@@ -83,10 +83,70 @@ impl CarSoftApStatus {
     }
 }
 
+fn is_valid_phy_name(name: &str) -> bool {
+    name.strip_prefix("phy")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn detect_softap_phy_in(wlan0_phy_link: &Path, ieee80211_dir: &Path) -> Option<String> {
+    // 1. Prefer the exact phy backing wlan0 (e.g. phy0 or dynamic phy95 on 2026.26.300.12+).
+    //    On vehicles where wlan0 is a VLAN (wlan0@eth0) with no MCU radio (e.g. Model Y L),
+    //    phy80211 does not exist and step 2 also yields None.
+    if let Ok(target) = fs::read_link(wlan0_phy_link) {
+        if let Some(name) = target.file_name().and_then(|s| s.to_str()) {
+            if is_valid_phy_name(name) && ieee80211_dir.join(name).exists() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    // 2. Fallback: scan /sys/class/ieee80211/phy* deduplicating by canonical target path
+    //    (coexists cleanly with any external /run/fakephy bind-mount aliases).
+    let rd = fs::read_dir(ieee80211_dir).ok()?;
+    let mut entries: Vec<(String, Option<std::path::PathBuf>)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !is_valid_phy_name(&name) {
+                return None;
+            }
+            let canon = fs::canonicalize(e.path()).ok();
+            Some((name, canon))
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| {
+        let na = a.0.strip_prefix("phy").and_then(|s| s.parse::<u32>().ok()).unwrap_or(u32::MAX);
+        let nb = b.0.strip_prefix("phy").and_then(|s| s.parse::<u32>().ok()).unwrap_or(u32::MAX);
+        na.cmp(&nb).then_with(|| a.0.cmp(&b.0))
+    });
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen_canon: Vec<std::path::PathBuf> = Vec::new();
+    for (name, canon) in entries {
+        if let Some(c) = canon {
+            if seen_canon.contains(&c) {
+                continue;
+            }
+            seen_canon.push(c);
+        }
+        unique.push(name);
+    }
+    unique.into_iter().next()
+}
+
+pub fn detect_softap_phy() -> Option<String> {
+    if !Path::new("/usr/sbin/iw").exists() || system_dbus_socket_path().is_none() {
+        return None;
+    }
+    detect_softap_phy_in(
+        Path::new("/sys/class/net/wlan0/phy80211"),
+        Path::new("/sys/class/ieee80211"),
+    )
+}
+
 pub fn is_softap_supported() -> bool {
-    Path::new("/sys/class/ieee80211/phy0").exists()
-        && Path::new("/usr/sbin/iw").exists()
-        && system_dbus_socket_path().is_some()
+    detect_softap_phy().is_some()
 }
 
 fn system_dbus_socket_path() -> Option<&'static str> {
@@ -902,9 +962,12 @@ impl CarSoftApManager {
         if ssid_clean.is_empty() || passphrase.len() < 8 {
             return Err("车载热点名称为空或密码不足 8 位".to_owned());
         }
-        if !is_softap_supported() {
-            return Err("当前车机硬件未暴露 phy0 / iw，无法创建内置 5GHz 虚拟热点".to_owned());
-        }
+        let phy_name = match detect_softap_phy() {
+            Some(p) => p,
+            None => {
+                return Err("当前车机未检测到内置 Wi-Fi 射频 (ieee80211 phy) 或 iw，无法创建内置 5GHz 虚拟热点，请切换共享 Wi-Fi 模式".to_owned());
+            }
+        };
 
         let mut g = self.inner.lock();
         if let Some(ref cur) = *g {
@@ -977,16 +1040,16 @@ impl CarSoftApManager {
 
             let created = run_cmd(
                 "/usr/sbin/iw",
-                &["phy", "phy0", "interface", "add", CAR_AP_IFACE, "type", "managed", "addr", &ap_mac_str],
+                &["phy", &phy_name, "interface", "add", CAR_AP_IFACE, "type", "managed", "addr", &ap_mac_str],
             ) || run_cmd(
                 "/usr/sbin/iw",
-                &["phy", "phy0", "interface", "add", CAR_AP_IFACE, "type", "managed"],
+                &["phy", &phy_name, "interface", "add", CAR_AP_IFACE, "type", "managed"],
             ) || run_cmd(
                 "/usr/sbin/iw",
-                &["phy", "phy0", "interface", "add", CAR_AP_IFACE, "type", "__ap"],
+                &["phy", &phy_name, "interface", "add", CAR_AP_IFACE, "type", "__ap"],
             );
             if !created {
-                last_cfg_err = Some("iw phy0 创建虚拟热点网卡 ve-cp0 失败".to_owned());
+                last_cfg_err = Some(format!("iw {phy_name} 创建虚拟热点网卡 ve-cp0 失败"));
                 continue;
             }
             let _ = run_cmd("/sbin/sysctl", &["-w", "net.ipv6.conf.ve-cp0.disable_ipv6=0"]);
@@ -1114,5 +1177,45 @@ impl CarSoftApManager {
             last_client_ip: self.last_client_ip.lock().clone(),
             error: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn detect_softap_phy_handles_dynamic_phy95_and_empty_vlan_host() {
+        let base = std::env::temp_dir().join(format!("pb-car-ap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ieee = base.join("ieee80211");
+        let target_dev = base.join("devices/phy95");
+        let net_wlan = base.join("net/wlan0");
+        fs::create_dir_all(&ieee).unwrap();
+        fs::create_dir_all(&target_dev).unwrap();
+        fs::create_dir_all(&net_wlan).unwrap();
+
+        // Empty ieee80211 (e.g. Model Y L wlan0@eth0 with no MCU Wi-Fi radio) -> None
+        assert_eq!(detect_softap_phy_in(&net_wlan.join("phy80211"), &ieee), None);
+
+        // Dynamic phy95 with no phy0 -> Some("phy95")
+        symlink(&target_dev, ieee.join("phy95")).unwrap();
+        assert_eq!(
+            detect_softap_phy_in(&net_wlan.join("phy80211"), &ieee).as_deref(),
+            Some("phy95")
+        );
+
+        // wlan0/phy80211 symlink takes priority even if another phy exists
+        let target_dev2 = base.join("devices/phy2");
+        fs::create_dir_all(&target_dev2).unwrap();
+        symlink(&target_dev2, ieee.join("phy2")).unwrap();
+        symlink(&target_dev, net_wlan.join("phy80211")).unwrap();
+        assert_eq!(
+            detect_softap_phy_in(&net_wlan.join("phy80211"), &ieee).as_deref(),
+            Some("phy95")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

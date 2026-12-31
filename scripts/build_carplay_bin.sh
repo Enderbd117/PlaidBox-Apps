@@ -1052,6 +1052,8 @@ const RETRY_INTERVAL_MILLIS: u64 = 1_800;
 const NOTIF_POLL_SLICE_MILLIS: u64 = 250;
 const RETRY_CHECK_MILLIS: u64 = 100;
 const MAXIMUM_STEP_TIMEOUT_MILLIS: u64 = 5_000;
+const PAIR_REQUEST_TIMEOUT_MILLIS: u64 = 20_000;
+const PAIR_POLL_SLICE_MILLIS: u64 = 250;
 const MAXIMUM_TOTAL_TIMEOUT_MILLIS: u64 = 5 * 60_000;
 const MAX_PENDING_CACHE_ENTRIES: usize = 16;
 const PENDING_CACHE_TTL_NANOS: u64 = 10 * 60 * 1_000_000_000;
@@ -1307,8 +1309,8 @@ impl InsecureNotificationProxy {
             if slice_rem == 0 {
                 return Ok(NotifWaitResult::Elapsed);
             }
-            let slice = NOTIF_POLL_SLICE_MILLIS.min(slice_rem).min(overall_rem).max(1);
-            match self.channel.receive(slice) {
+            let wait_ms = slice_rem.min(overall_rem).max(1);
+            match self.channel.receive_cancellable(wait_ms, NOTIF_POLL_SLICE_MILLIS, is_cancelled) {
                 Ok(msg) => {
                     let cmd = msg.get("Command").and_then(LockdownPlistValue::as_text).unwrap_or("");
                     let name = msg.get("Name").and_then(LockdownPlistValue::as_text).unwrap_or("");
@@ -1320,7 +1322,7 @@ impl InsecureNotificationProxy {
                         return Ok(NotifWaitResult::RequestHostBuid);
                     }
                 }
-                Err(UsbError::TimedOut(_)) => continue,
+                Err(UsbError::TimedOut(_)) => return Ok(NotifWaitResult::Elapsed),
                 Err(UsbError::DeviceUnavailable(msg)) => return Err(UsbError::DeviceUnavailable(msg)),
                 Err(_) => return Ok(NotifWaitResult::Closed),
             }
@@ -1336,11 +1338,17 @@ fn is_transient_pairing_error(error: &UsbError) -> bool {
             ErrorKind::UnexpectedEof
                 | ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
                 | ErrorKind::BrokenPipe
                 | ErrorKind::TimedOut
                 | ErrorKind::WouldBlock
                 | ErrorKind::Interrupted
         ),
+        UsbError::DeviceUnavailable(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("tcp connection")
+                && (lower.contains("reset") || lower.contains("not open"))
+        }
         UsbError::Protocol(msg) => {
             let lower = msg.to_ascii_lowercase();
             lower.contains("ended")
@@ -1351,6 +1359,39 @@ fn is_transient_pairing_error(error: &UsbError) -> bool {
         }
         _ => false,
     }
+}
+
+fn send_pair_and_wait_cancellable(
+    channel: &LockdownPlistChannel,
+    request: &LockdownPlistDict,
+    max_wait_millis: u64,
+    deadline: &Deadline,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<LockdownPlistDict, UsbError> {
+    check_cancelled(is_cancelled)?;
+    channel.send(request)?;
+    let overall_rem = deadline.remaining_millis()?;
+    let wait_ms = max_wait_millis.min(overall_rem).max(1);
+    match channel.receive_cancellable(wait_ms, PAIR_POLL_SLICE_MILLIS, is_cancelled) {
+        Ok(resp) => Ok(resp),
+        Err(UsbError::TimedOut(_)) => Err(UsbError::TimedOut(format!(
+            "Lockdown Pair response timed out after {wait_ms} ms"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+fn pair_request_classic(label: &str, pair_record: &LockdownPairRecord) -> Result<LockdownPlistDict, UsbError> {
+    Ok(LockdownPlistDict::new()
+        .with("Label", LockdownPlistValue::text(label))
+        .with(
+            "PairRecord",
+            LockdownPlistValue::Dictionary(LockdownPlistDict::from_plist(
+                &pair_record.to_pair_request_dictionary(),
+            )?),
+        )
+        .with("Request", LockdownPlistValue::text("Pair"))
+        .with("ProtocolVersion", LockdownPlistValue::text("2")))
 }""",
     "pairing.rs header, cache, probe, verify, notification proxy",
 )
@@ -1478,6 +1519,8 @@ replace_once(
         let mut notif_proxy: Option<InsecureNotificationProxy> = None;
         let mut notif_open_attempts = 0u32;
         let mut transient_remote_errors = 0u32;
+        let mut saw_request_pair = false;
+        let mut use_classic_pair = false;
         let mut last_diag_tag = String::new();
         let mut attempt = 0u32;
 
@@ -1495,6 +1538,35 @@ replace_once(
                 return Err(map_timeout(err, last_was_password_protected));
             }
             attempt += 1;
+
+            // On retry attempts (especially after request_pair or a mid-passcode timeout/RST),
+            // check whether lockdownd already committed our pair_record before issuing another Pair.
+            if attempt > 1
+                && let Some(ref existing) = pair_record
+                && !last_was_password_protected
+            {
+                let probe_ms = step_timeout_millis(&deadline)
+                    .map_err(|e| map_timeout(e, last_was_password_protected))?
+                    .min(3_000);
+                if matches!(
+                    probe_pair_record(&self.connector, label, existing, probe_ms),
+                    PairProbeOutcome::Valid
+                ) {
+                    check_cancelled(is_cancelled)?;
+                    if let Some(key) = &cache_key {
+                        self.cache.remove(key);
+                    }
+                    self.emit_diag_once(
+                        &mut last_diag_tag,
+                        "probe-ok",
+                        &format!("lockdown pair confirmed via StartSession/ValidatePair probe attempt={attempt}"),
+                    );
+                    return Ok(PairedRecord {
+                        pair_record: existing.clone(),
+                        escrow_bag: None,
+                    });
+                }
+            }
 
             let step_ms = step_timeout_millis(&deadline)
                 .map_err(|e| map_timeout(e, last_was_password_protected))?;
@@ -1613,6 +1685,7 @@ replace_once(
 
             // Subscribe insecure_notification_proxy BEFORE sending Pair so a quick Trust tap
             // cannot fire request_pair before ObserveNotification is registered.
+            let mut opened_notif_now = false;
             if notif_proxy.is_none()
                 && notif_open_attempts < MAX_NOTIF_PROXY_OPEN_ATTEMPTS
                 && !last_was_password_protected
@@ -1620,6 +1693,7 @@ replace_once(
                 notif_open_attempts += 1;
                 notif_proxy = InsecureNotificationProxy::open(&self.connector, label, &deadline, is_cancelled);
                 if notif_proxy.is_some() {
+                    opened_notif_now = true;
                     self.emit_diag_once(
                         &mut last_diag_tag,
                         "notif-sub",
@@ -1628,12 +1702,50 @@ replace_once(
                 }
             }
 
-            tracing::info!("lockdown pair attempt={attempt}");
-            let step_ms = step_timeout_millis(&deadline)
-                .map_err(|e| map_timeout(e, last_was_password_protected))?;
-            let pair_res = channel.request(&pair_request(label, &record)?, step_ms);
+            // If we opened insecure_notification_proxy on a separate lockdown connection above,
+            // refresh the Pair channel so Pair never runs on a stale/idle lockdown socket.
+            let pair_channel = if opened_notif_now {
+                drop(channel);
+                let fresh_ms = step_timeout_millis(&deadline)
+                    .map_err(|e| map_timeout(e, last_was_password_protected))?;
+                match self.connector.connect(LOCKDOWN_PORT, fresh_ms) {
+                    Ok(c) => LockdownPlistChannel::new(c),
+                    Err(e) if is_transient_pairing_error(&e) => {
+                        self.emit_diag_once(
+                            &mut last_diag_tag,
+                            "pair-reconn",
+                            &format!("lockdown pair fresh-connect transient error attempt={attempt}: {e}"),
+                        );
+                        wait_for_retry_interval(self.retry_interval_millis, &deadline, is_cancelled)
+                            .map_err(|err| map_timeout(err, last_was_password_protected))?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                channel
+            };
+
+            tracing::info!("lockdown pair attempt={attempt} classic={use_classic_pair}");
+            let pair_wait_ms = PAIR_REQUEST_TIMEOUT_MILLIS.min(
+                deadline
+                    .remaining_millis()
+                    .map_err(|e| map_timeout(e, last_was_password_protected))?,
+            );
+            let req_dict = if use_classic_pair {
+                pair_request_classic(label, &record)?
+            } else {
+                pair_request(label, &record)?
+            };
+            let pair_res = send_pair_and_wait_cancellable(
+                &pair_channel,
+                &req_dict,
+                pair_wait_ms,
+                &deadline,
+                is_cancelled,
+            );
             check_cancelled(is_cancelled)?;
-            drop(channel);
+            drop(pair_channel);
 
             match pair_res {
                 Ok(response) => match error_code_or_none(&response)? {
@@ -1740,6 +1852,15 @@ replace_once(
                 },
                 Err(e) if is_transient_pairing_error(&e) => {
                     tracing::info!("lockdown pair attempt={attempt} transient error (passcode/reset): {e}");
+                    let tag = format!("transient-{}", attempt.min(4));
+                    self.emit_diag_once(
+                        &mut last_diag_tag,
+                        &tag,
+                        &format!("lockdown pair attempt={attempt} awaiting response ({e}); retrying"),
+                    );
+                    if saw_request_pair || attempt >= 2 {
+                        use_classic_pair = !use_classic_pair;
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -1757,6 +1878,7 @@ replace_once(
                 if let Some(proxy) = &notif_proxy {
                     match proxy.wait_event(cycle_rem, &deadline, is_cancelled) {
                         Ok(NotifWaitResult::RequestPair) => {
+                            saw_request_pair = true;
                             self.emit_diag_once(
                                 &mut last_diag_tag,
                                 "notif-pair",
@@ -2540,11 +2662,241 @@ replace_once(
     "mux/host.rs begin_cancellable",
 )
 
+# 2g-2. Harden Iap2UsbMuxHost TCP send segmentation (1400B MSS + USB 2.0 512B ZLP-boundary avoidance)
+#       so ~4.9 KB Lockdown Pair plists never overflow iOS pre-transition USBMUX TCP window or stall on 512B ZLP.
+replace_once(
+    "crates/cars-usb/src/mux/host.rs",
+    """const MAX_SEND_PAYLOAD_BYTES: usize = 16 * 1024;""",
+    """const MAX_SEND_PAYLOAD_BYTES: usize = 1_400;""",
+    "mux/host.rs MAX_SEND_PAYLOAD_BYTES 1400",
+)
+
+replace_once(
+    "crates/cars-usb/src/mux/host.rs",
+    """    /// Sends `data` as an ordered byte stream, split into USBMUX TCP payloads of at most 16 KiB.
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        self.state.lock().check_connected().map_err(to_io_error)?;
+        for chunk in data.chunks(MAX_SEND_PAYLOAD_BYTES) {
+            let _write = self.write_lock.lock();
+            let (sequence, acknowledgement) = {
+                let state = self.state.lock();
+                state.check_connected().map_err(to_io_error)?;
+                (state.next_sequence, state.next_acknowledgement)
+            };
+            self.host
+                .send_tcp(
+                    self.source_port,
+                    self.destination_port,
+                    sequence,
+                    acknowledgement,
+                    TCP_ACK,
+                    chunk,
+                )
+                .map_err(to_io_error)?;
+            let mut state = self.state.lock();
+            state.next_sequence = state.next_sequence.wrapping_add(chunk.len() as u32);
+        }
+        Ok(())
+    }""",
+    """    /// Sends `data` as an ordered byte stream, split into MSS-safe USBMUX TCP payloads (<= 1400 B)
+    /// while splitting any exact USB 2.0 512-byte bulk packet multiple to avoid missing-ZLP stalls.
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        let _write = self.write_lock.lock();
+        self.state.lock().check_connected().map_err(to_io_error)?;
+        for chunk in data.chunks(MAX_SEND_PAYLOAD_BYTES) {
+            let frame_bytes = MUX_HEADER_BYTES + TCP_HEADER_BYTES + chunk.len();
+            let sub_chunks: [&[u8]; 2] = if frame_bytes % 512 == 0 && chunk.len() > 1 {
+                [&chunk[..chunk.len() - 1], &chunk[chunk.len() - 1..]]
+            } else {
+                [chunk, &[]]
+            };
+            for sub in sub_chunks {
+                if sub.is_empty() {
+                    continue;
+                }
+                let (sequence, acknowledgement) = {
+                    let state = self.state.lock();
+                    state.check_connected().map_err(to_io_error)?;
+                    (state.next_sequence, state.next_acknowledgement)
+                };
+                self.host
+                    .send_tcp(
+                        self.source_port,
+                        self.destination_port,
+                        sequence,
+                        acknowledgement,
+                        TCP_ACK,
+                        sub,
+                    )
+                    .map_err(to_io_error)?;
+                let mut state = self.state.lock();
+                state.next_sequence = state.next_sequence.wrapping_add(sub.len() as u32);
+            }
+        }
+        Ok(())
+    }""",
+    "mux/host.rs ZLP-safe TCP send",
+)
+
+replace_once(
+    "crates/cars-usb/src/lockdown/plist_channel.rs",
+    """    /// Receives one root dictionary, consuming exactly one framed XML plist.
+    pub fn receive(&self, timeout_millis: u64) -> Result<LockdownPlistDict, UsbError> {
+        let _io = self.io_lock.lock();
+        self.check_open()?;
+        self.receive_locked(timeout_millis)
+    }""",
+    """    /// Receives one root dictionary, consuming exactly one framed XML plist.
+    pub fn receive(&self, timeout_millis: u64) -> Result<LockdownPlistDict, UsbError> {
+        let _io = self.io_lock.lock();
+        self.check_open()?;
+        self.receive_locked(timeout_millis)
+    }
+
+    /// Receives one framed Lockdown plist while polling `is_cancelled` between slices,
+    /// NEVER discarding partially-received header or payload bytes across poll slices.
+    pub fn receive_cancellable(
+        &self,
+        timeout_millis: u64,
+        poll_slice_millis: u64,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<LockdownPlistDict, UsbError> {
+        let _io = self.io_lock.lock();
+        self.check_open()?;
+        validate_timeout(timeout_millis)?;
+        let slice_ms = poll_slice_millis.max(1);
+        let wait_deadline = deadline_after_millis(timeout_millis);
+        let header = self.read_fully_cancellable(LENGTH_BYTES, wait_deadline, slice_ms, false, is_cancelled)?;
+        let length = header.iter().fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+        if length < 1 || length > self.maximum_message_bytes as u64 {
+            return Err(UsbError::Protocol(format!(
+                "Invalid Lockdown plist message length {length} (maximum {})",
+                self.maximum_message_bytes
+            )));
+        }
+        let length = usize::try_from(length)
+            .map_err(|_| UsbError::Protocol("Lockdown plist message length does not fit in memory".into()))?;
+        let body_deadline = wait_deadline.max(deadline_after_millis(5_000));
+        let payload = self.read_fully_cancellable(length, body_deadline, slice_ms, true, is_cancelled)?;
+        if payload.starts_with(b"bplist00") {
+            let decoded = cars_plist::bplist::decode(&payload)
+                .map_err(|error| UsbError::Protocol(format!("Invalid Lockdown binary plist: {error}")))?;
+            match decoded {
+                cars_plist::Value::Dict(dict) => LockdownPlistDict::from_plist(&dict),
+                _ => Err(UsbError::Protocol("Lockdown binary plist root was not a dictionary".into())),
+            }
+        } else {
+            parse_xml(&payload)
+        }
+    }
+
+    fn read_fully_cancellable(
+        &self,
+        byte_count: usize,
+        mut deadline_nanos: u64,
+        poll_slice_millis: u64,
+        started_frame: bool,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, UsbError> {
+        let mut result = Vec::with_capacity(byte_count);
+        let mut in_frame = started_frame;
+        while result.len() < byte_count {
+            if is_cancelled() {
+                return Err(UsbError::DeviceUnavailable("Lockdown plist receive cancelled".into()));
+            }
+            if nano_time() >= deadline_nanos {
+                return Err(frame_timed_out());
+            }
+            let rem = remaining_millis(deadline_nanos).max(1);
+            let slice = poll_slice_millis.min(rem).max(1);
+            match self.connection.recv(byte_count - result.len(), slice) {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        return Err(UsbError::Protocol(
+                            "USBMUX TCP stream ended inside a Lockdown plist frame".into(),
+                        ));
+                    }
+                    if chunk.len() > byte_count - result.len() {
+                        return Err(UsbError::Protocol(
+                            "USBMUX TCP stream returned more bytes than requested".into(),
+                        ));
+                    }
+                    if !in_frame {
+                        in_frame = true;
+                        deadline_nanos = deadline_nanos.max(deadline_after_millis(5_000));
+                    }
+                    result.extend_from_slice(&chunk);
+                }
+                Ok(None) => continue,
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(result)
+    }""",
+    "plist_channel.rs framing-safe receive_cancellable",
+)
+
+replace_once(
+    "crates/cars-usb/src/mux/host.rs",
+    """        assert_eq!(
+            vec![16_384, 16_384, 7_232],
+            sent.iter().map(|s| s.payload.len()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![1, 1 + 16_384, 1 + 32_768],
+            sent.iter().map(|s| s.sequence).collect::<Vec<_>>()
+        );
+        assert_eq!(payload, sent.iter().flat_map(|s| s.payload.clone()).collect::<Vec<_>>());
+        connection.send(&[]).unwrap();
+        host.close();
+    }""",
+    """        let mut expected_lens = vec![1_400; 28];
+        expected_lens.push(800);
+        assert_eq!(
+            expected_lens,
+            sent.iter().map(|s| s.payload.len()).collect::<Vec<_>>()
+        );
+        assert!(sent.iter().all(|s| (MUX_HEADER_BYTES + TCP_HEADER_BYTES + s.payload.len()) % 512 != 0));
+        let mut expected_seq = 1u32;
+        for s in &sent {
+            assert_eq!(expected_seq, s.sequence);
+            expected_seq = expected_seq.wrapping_add(s.payload.len() as u32);
+        }
+        assert_eq!(payload, sent.iter().flat_map(|s| s.payload.clone()).collect::<Vec<_>>());
+        connection.send(&[]).unwrap();
+        host.close();
+    }
+
+    #[test]
+    fn send_avoids_exact_512_byte_usb_bulk_zlp_boundary() {
+        let pipe = FakePipe::device();
+        let host = Iap2UsbMuxHost::open(pipe.clone(), 1000, no_diag()).unwrap();
+        let connection = host.connect(LOCKDOWN_PORT, 2_000).unwrap();
+        // 16 (MUX) + 20 (TCP) + 476 = 512 bytes exact USB 2.0 bulk packet boundary
+        let payload = vec![0x5Au8; 476];
+        connection.send(&payload).unwrap();
+        let sent: Vec<SentTcp> = sent_tcp(&pipe).into_iter().filter(|s| !s.payload.is_empty()).collect();
+        assert_eq!(vec![475, 1], sent.iter().map(|s| s.payload.len()).collect::<Vec<_>>());
+        assert!(sent.iter().all(|s| (MUX_HEADER_BYTES + TCP_HEADER_BYTES + s.payload.len()) % 512 != 0));
+        assert_eq!(payload, sent.iter().flat_map(|s| s.payload.clone()).collect::<Vec<_>>());
+        host.close();
+    }""",
+    "mux/host.rs test 1400B MSS + 512B ZLP boundary",
+)
+
 # 2h. Patch IphoneUsbHost (cars-usb/src/iphone/host.rs):
 #     - UsbmuxPreflightHandler + open_carplay_within_preflight
 #     - Pre-0x52 USBMUX Config 3/4 preflight when unpaired, and post-rejection/unanswered preflight when paired
 #     - Mode 3 fallback (0x52 wIndex=4 -> fallback wIndex=3) when paired / after preflight
 #     - Wire IphoneUsbPipe::with_device for bulk stall CLEAR_FEATURE(ENDPOINT_HALT) recovery
+replace_once(
+    "crates/cars-usb/src/iphone/host.rs",
+    """pub const DEVICE_POLL_INTERVAL_MILLIS: u64 = 100;""",
+    """pub const DEVICE_POLL_INTERVAL_MILLIS: u64 = 250;""",
+    "host.rs DEVICE_POLL_INTERVAL_MILLIS 250",
+)
+
 replace_once(
     "crates/cars-usb/src/iphone/host.rs",
     """const CARPLAY_CONFIGURATION_REQUEST: u8 = 0x52;

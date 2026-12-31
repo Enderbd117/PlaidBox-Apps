@@ -766,7 +766,7 @@
   'use strict';
   const API = 'http://127.0.0.1:49530';
   const WS_URL = 'ws://127.0.0.1:49530/ws';
-  const UI_VERSION = '1.0.19';
+  const UI_VERSION = '1.0.20';
   const WS_BACKOFF_MS = [400, 800, 1500, 2500];
   const KEYFRAME_MIN_INTERVAL_MS = 1500;
 
@@ -2285,19 +2285,28 @@
 
       const phoneJoined = st.connected_transport === 'wireless' || st.connected_transport === 'wireless_lan' || activeConnecting;
       const wifiMode = getWifiChannelMode(st);
-      const isSharedWifi = wifiMode === 'shared_wifi';
+      const apUnsupported = ap.supported === false;
+      const isSharedWifi = wifiMode === 'shared_wifi' || apUnsupported;
       const netStepLabel = isSharedWifi ? '共享 Wi-Fi' : '5GHz 专网';
       const sharedWifiReady = !!(wp.wlan_ip && (wp.wlan_ssid || (st.prefs && st.prefs.wifi_ssid)));
+      const btNoAdapter = !wp.native_bluez_supported && !wp.bluez_dbus_ready && (!Array.isArray(wp.usb_bt_dongles) || wp.usb_bt_dongles.length === 0);
+      const isBcmChip = String(wp.tesla_bt_type || '').toLowerCase() === 'bcm';
       const wSub = btSwitching
         ? (isSharedWifi ? '正在配置原车蓝牙与共享 Wi-Fi 通道（约 6~8 秒）…' : '正在配置车载 5GHz 专网与蓝牙（约 6~8 秒）…')
         : wirelessOn
-          ? (isSharedWifi
-              ? (wp.wlan_ssid
-                  ? ('已开启 · 共享 Wi-Fi「' + wp.wlan_ssid + '」' + (phoneJoined ? ' · 手机已接入' : ''))
-                  : '已开启 · 共享 Wi-Fi（请先在车机右上角连接热点）')
-              : (ap.active
-                  ? ('已开启 · ' + (ap.ssid || 'Tesla-CarPlay') + (phoneJoined ? ' · 手机已接入' : '（手机保持 5G 流量）'))
-                  : '已开启 · 正在准备车载 5GHz 专网…'))
+          ? (btNoAdapter
+              ? (isBcmChip
+                  ? 'Intel 车型原车博通蓝牙不支持免外设无线 · 请插手套箱数据线或外接 CSR8510 蓝牙棒'
+                  : '未检测到可用无线蓝牙适配器 · 请插手套箱数据线或外接免驱 CSR8510 蓝牙棒')
+              : (isSharedWifi
+                  ? (wp.wlan_ssid
+                      ? ('已开启 · ' + (apUnsupported ? '本车无虚拟热点射频，使用共享 Wi-Fi「' : '共享 Wi-Fi「') + wp.wlan_ssid + '」' + (phoneJoined ? ' · 手机已接入' : ''))
+                      : (apUnsupported
+                          ? '本车不支持虚拟热点 · 请在车机右上角连接手机热点（共享 Wi-Fi）'
+                          : '已开启 · 共享 Wi-Fi（请先在车机右上角连接热点）'))
+                  : (ap.active
+                      ? ('已开启 · ' + (ap.ssid || 'Tesla-CarPlay') + (phoneJoined ? ' · 手机已接入' : '（手机保持 5G 流量）'))
+                      : '已开启 · 正在准备车载 5GHz 专网…')))
           : '已关闭 · 当前仅使用手套箱有线直连';
       document.getElementById('wait-wireless-sub').textContent = wSub;
       document.getElementById('modal-wireless-sub').textContent = wSub;
@@ -2457,16 +2466,39 @@
           showRecovery: false,
         } : { show: false });
       } else if (wirelessOn) {
-        titleEl.textContent = '正在等待 iPhone 连接';
-        subEl.textContent = isSharedWifi
-          ? '保持手机与车机连入同一共享 Wi-Fi 并开启蓝牙即可自动投屏，或直接插入手套箱数据线'
-          : '保持手机蓝牙与 Wi-Fi 开启即可自动投屏，或直接插入手套箱数据线';
-        setStep(1, btReady ? 'done' : 'active', '蓝牙待命');
-        setStep(2, (isSharedWifi ? sharedWifiReady : ap.active) ? 'active' : '', netStepLabel);
-        setStep(3, '', '投屏就绪');
-        line1.className = btReady ? 'step-line lit' : 'step-line';
-        line2.className = 'step-line';
-        renderWiredGuide({ show: false });
+        if (btNoAdapter) {
+          showWiredGuide = true;
+          titleEl.textContent = '请插入手套箱数据线连接 CarPlay';
+          subEl.textContent = isBcmChip
+            ? 'Intel Atom 车型原车博通 (bcm) 蓝牙不支持免外设接管，请直接插有线使用，或插入免驱 CSR8510 USB 蓝牙适配器开启无线 CarPlay'
+            : '当前未检测到可用蓝牙 iAP2 适配器，请插入手套箱数据线，或外接免驱 CSR8510 USB 蓝牙棒';
+          setStep(1, '', isBcmChip ? '需 USB/蓝牙棒' : '无蓝牙适配器');
+          setStep(2, (isSharedWifi ? sharedWifiReady : ap.active) ? 'active' : '', netStepLabel);
+          setStep(3, '', '投屏就绪');
+          line1.className = 'step-line';
+          line2.className = 'step-line';
+          renderWiredGuide({
+            show: true,
+            tone: 'tone-warn',
+            title: isBcmChip ? 'Intel Atom (bcm) 车型连接指引' : '无线蓝牙适配器未就绪',
+            lines: [
+              '① 有线直连（推荐）：直接将 iPhone 插入副驾手套箱 USB-A 口并点击「信任」即可投屏',
+              '② 无线升级：在 USB 扩展坞插入免驱 CSR8510 蓝牙 4.0 适配器，即可开启无线自动连接',
+            ],
+            showRecovery: false,
+          });
+        } else {
+          titleEl.textContent = '正在等待 iPhone 连接';
+          subEl.textContent = isSharedWifi
+            ? '保持手机与车机连入同一共享 Wi-Fi 并开启蓝牙即可自动投屏，或直接插入手套箱数据线'
+            : '保持手机蓝牙与 Wi-Fi 开启即可自动投屏，或直接插入手套箱数据线';
+          setStep(1, btReady ? 'done' : 'active', '蓝牙待命');
+          setStep(2, (isSharedWifi ? sharedWifiReady : ap.active) ? 'active' : '', netStepLabel);
+          setStep(3, '', '投屏就绪');
+          line1.className = btReady ? 'step-line lit' : 'step-line';
+          line2.className = 'step-line';
+          renderWiredGuide({ show: false });
+        }
       } else {
         titleEl.textContent = '请插入手套箱 USB 数据线';
         subEl.textContent = '插线即连 60fps；也可开启下方开关启用无线自动直连';

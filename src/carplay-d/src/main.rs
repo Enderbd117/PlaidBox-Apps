@@ -1,4 +1,4 @@
-//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.19)
+//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.20)
 //!
 //! Pure-Rust, zero-dongle, offline-MFi wired USB (`nusb` + `smoltcp` NCM) & wireless
 //! (`zbus` BlueZ + `wlan0` mDNS AirPlay + LAN upstream relay) CarPlay engine for Tesla INFOZ.
@@ -348,10 +348,11 @@ pub(crate) fn has_apple_usb_in_sysfs() -> bool {
     false
 }
 
-fn authorize_and_read_apple_sysfs() -> HashMap<String, String> {
+fn authorize_and_read_apple_sysfs() -> (bool, HashMap<String, String>) {
+    let mut any_apple = false;
     let mut serials = HashMap::new();
     let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") else {
-        return serials;
+        return (false, serials);
     };
     for entry in rd.flatten() {
         let fname = entry.file_name().to_string_lossy().to_string();
@@ -362,6 +363,7 @@ fn authorize_and_read_apple_sysfs() -> HashMap<String, String> {
         if !read_sys_attr(&p, "idVendor").eq_ignore_ascii_case("05ac") {
             continue;
         }
+        any_apple = true;
         if read_sys_attr(&p, "authorized") == "0" {
             let _ = fs::write(p.join("authorized"), "1");
         }
@@ -382,7 +384,7 @@ fn authorize_and_read_apple_sysfs() -> HashMap<String, String> {
             }
         }
     }
-    serials
+    (any_apple, serials)
 }
 
 struct ResilientTeslaUsbHost {
@@ -404,7 +406,14 @@ impl ResilientTeslaUsbHost {
 
 impl UsbHost for ResilientTeslaUsbHost {
     fn devices(&self) -> Result<Vec<UsbDeviceInfo>, UsbError> {
-        let mut serial_map = authorize_and_read_apple_sysfs();
+        let (any_apple, mut serial_map) = authorize_and_read_apple_sysfs();
+        if !any_apple {
+            let mut seen = self.first_seen.lock();
+            if !seen.is_empty() {
+                seen.clear();
+            }
+            return Ok(Vec::new());
+        }
         let mut devs = self.inner.devices()?;
 
         // Stabilize newly inserted Apple devices (~320ms) so plug-in contact bounce & sysfs serial
@@ -435,7 +444,8 @@ impl UsbHost for ResilientTeslaUsbHost {
             let deadline = Instant::now() + Duration::from_millis(320);
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(80));
-                serial_map = authorize_and_read_apple_sysfs();
+                let (_apple, next_serials) = authorize_and_read_apple_sysfs();
+                serial_map = next_serials;
                 if let Ok(next) = self.inner.devices() {
                     devs = next;
                 }
@@ -3645,8 +3655,8 @@ async fn api_wifi_channel(
                 }
             }
         } else {
-            st_bg.log("[无线通道] 已设为车载 5GHz 专网（当前环境不支持 phy0 AP，将自动使用车机 Wi-Fi）");
-            "已设为车载 5GHz 专网（当前硬件不支持虚拟热点，已回退车机 Wi-Fi）".to_owned()
+            st_bg.log("[无线通道] 当前车机无内置 Wi-Fi AP 射频 (ieee80211 phy)，已自动回退使用车机共享 Wi-Fi");
+            "当前车机不支持内置虚拟热点，已自动回退使用车机共享 Wi-Fi".to_owned()
         };
 
         st_bg.refresh_wireless_or_all();
@@ -3800,6 +3810,13 @@ async fn api_wireless_toggle(
                             st_bg.log(format!("[无线一体开关] 车载热点拉起失败（已回退共享 Wi-Fi）: {e}"));
                         }
                     }
+                } else {
+                    let p_now = probe_tesla_wireless();
+                    ap_note = match p_now.wlan_ssid.as_deref() {
+                        Some(s) => format!("当前车机无虚拟热点射频，已回退共享 Wi-Fi「{s}」"),
+                        None => "当前车机无虚拟热点射频，请切至共享 Wi-Fi 并连接手机热点".to_owned(),
+                    };
+                    st_bg.log(format!("[无线一体开关] {ap_note}"));
                 }
             } else {
                 st_bg.car_ap.stop();
@@ -3853,10 +3870,15 @@ async fn api_wireless_toggle(
             st_bg.refresh_wireless_or_all();
             write_heartbeat_and_statusbar(&st_bg);
             let msg = if !post_probe.bluez_dbus_ready && post_probe.usb_bt_dongles.is_empty() {
-                if ap_note.is_empty() {
-                    "已开启无线通道，但未检测到可用蓝牙 iAP2 适配器（请插有线或外接 CSR8510 蓝牙棒）".to_owned()
+                let bt_hint = if post_probe.tesla_bt_type.eq_ignore_ascii_case("bcm") {
+                    "Intel 车型原车博通 (bcm) 蓝牙不支持免外设接管，请插手套箱数据线有线使用，或插入免驱 CSR8510 USB 蓝牙适配器开启无线"
                 } else {
-                    format!("{ap_note}，但未检测到可用蓝牙 iAP2 适配器（请插有线或外接 CSR8510 蓝牙棒）")
+                    "未检测到可用蓝牙 iAP2 适配器（请插手套箱有线或外接免驱 CSR8510 USB 蓝牙棒）"
+                };
+                if ap_note.is_empty() {
+                    format!("已开启无线通道，但{bt_hint}")
+                } else {
+                    format!("{ap_note}；{bt_hint}")
                 }
             } else if ap_note.is_empty() {
                 "无线 CarPlay 自动连接已开启".to_owned()

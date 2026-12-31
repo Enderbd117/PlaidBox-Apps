@@ -1410,8 +1410,13 @@ fn rollback_native_bluez_inner() -> Result<(), String> {
 fn bring_up_native_bluez_locked(force_cycle: bool) -> Result<String, String> {
     let pre = probe_tesla_wireless();
     if !pre.native_bluez_supported {
+        if pre.tesla_bt_type.eq_ignore_ascii_case("bcm") {
+            return Err(
+                "Intel 车型原车博通 (bcm) 蓝牙不支持免外设接管：请直接使用手套箱有线连接，或插入免驱 CSR8510 USB 蓝牙适配器开启无线 CarPlay".to_owned()
+            );
+        }
         return Err(format!(
-            "当前车机蓝牙类型 ({}) 不支持内置 BlueZ 零外设切换，请使用 USB 蓝牙棒或数据线直连",
+            "当前车机蓝牙类型 ({}) 不支持内置 BlueZ 零外设切换，请使用手套箱数据线直连或外接免驱 CSR8510 USB 蓝牙适配器",
             pre.tesla_bt_type
         ));
     }
