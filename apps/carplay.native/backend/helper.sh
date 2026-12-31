@@ -68,7 +68,7 @@ case "$ACT" in
     curl -fsS --max-time 4 -X POST -H 'Content-Type: application/json' -d '{"action":"restart"}' http://127.0.0.1:49530/api/control 2>/dev/null || true
     ;;
   diagnostic-ping)
-    echo "[helper] carplay.native v1.0.18 uid=$(id -u) host=$(hostname) time=$(date -Iseconds)"
+    echo "[helper] carplay.native v1.0.19 uid=$(id -u) host=$(hostname) time=$(date -Iseconds)"
     ;;
   *)
     echo '{"ok":false,"error":"unknown action"}'

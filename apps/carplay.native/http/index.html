@@ -382,6 +382,86 @@
   }
   .txt-input:focus { border-color: var(--accent); }
 
+  /* Paired Phones Management & Top-Level Floating Pairing Confirmation Banner (v1.0.19) */
+  .bt-pair-banner {
+    display: none; position: fixed; top: 22px; left: 50%; transform: translateX(-50%);
+    z-index: 80; width: min(440px, 92vw); padding: 14px 16px;
+    border-radius: 16px; background: var(--card-elev); border: 1.5px solid var(--accent);
+    box-shadow: var(--shadow); backdrop-filter: blur(12px);
+    text-align: left; gap: 8px; flex-direction: column;
+  }
+  .bt-pair-banner.show { display: flex; }
+  .bt-pair-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 13px; font-weight: 700; color: var(--text);
+  }
+  .bt-pair-code {
+    font-family: ui-monospace, Menlo, monospace; font-size: 18px; font-weight: 800;
+    letter-spacing: 0.14em; color: var(--accent);
+  }
+  .bt-pair-sub { font-size: 12px; color: var(--sub); line-height: 1.45; }
+
+  .wait-quick-row {
+    width: 100%; margin-top: 10px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }
+  .btn.oem-restore {
+    border-color: rgba(245, 158, 11, 0.36);
+    background: rgba(245, 158, 11, 0.11);
+    color: var(--text);
+  }
+  .btn.oem-restore:hover { background: rgba(245, 158, 11, 0.18); }
+
+  .sec-head-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .phone-list { display: flex; flex-direction: column; gap: 8px; }
+  .phone-empty {
+    font-size: 12px; line-height: 1.5; color: var(--sub);
+    padding: 10px 12px; border-radius: 11px;
+    background: var(--soft); border: 1px dashed var(--border);
+  }
+  .phone-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 12px; border-radius: 12px;
+    background: var(--soft); border: 1px solid var(--border);
+  }
+  .phone-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .phone-name-line {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+  }
+  .phone-name {
+    font-size: 13.5px; font-weight: 600; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .phone-badge {
+    flex-shrink: 0; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+    background: var(--card); border: 1px solid var(--border); color: var(--sub);
+  }
+  .phone-badge.ok {
+    background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.42); color: var(--ok);
+  }
+  .phone-badge.accent {
+    background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);
+  }
+  .phone-badge.warn {
+    background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.38); color: var(--warn);
+  }
+  .phone-sub {
+    font-size: 11.5px; color: var(--sub);
+    font-family: ui-monospace, Menlo, monospace;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .phone-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .oem-restore-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 12px; border-radius: 12px;
+    background: var(--soft); border: 1px solid var(--border);
+  }
+  .oem-restore-text { flex: 1; min-width: 0; }
+  .oem-restore-title { font-size: 13px; font-weight: 600; color: var(--text); }
+  .oem-restore-sub { font-size: 11.5px; color: var(--sub); margin-top: 2px; line-height: 1.4; }
+
   /* Collapsed Troubleshooting Section */
   .trouble-toggle {
     width: 100%; display: flex; align-items: center; justify-content: space-between;
@@ -410,6 +490,18 @@
 <body>
 
 <div id="toast-bar" role="status" aria-live="polite"></div>
+
+<div class="bt-pair-banner" id="bt-pair-banner" role="dialog" aria-live="assertive">
+  <div class="bt-pair-head">
+    <span id="bt-pair-title">正在与 iPhone 配对…</span>
+    <span class="bt-pair-code" id="bt-pair-code"></span>
+  </div>
+  <div class="bt-pair-sub" id="bt-pair-sub">请核对手机上的配对码后点击下方「确认配对」</div>
+  <div class="row" id="bt-pair-actions" style="margin-top:4px;display:none;">
+    <button type="button" class="btn sm primary" id="btn-pair-accept" onclick="confirmBtPairing(true)">确认配对</button>
+    <button type="button" class="btn sm danger" id="btn-pair-reject" onclick="confirmBtPairing(false)">拒绝</button>
+  </div>
+</div>
 
 <div id="stage">
   <canvas id="cp-canvas"></canvas>
@@ -547,7 +639,7 @@
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
         <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
       </svg>
-      <span><strong>提示：</strong>首次连接可能需要先使用有线（副驾手套箱 USB-A 口）完成一次配对，后续上车无需插线即可无线自动直连。</span>
+      <span id="first-pair-text">配对指引：打开 iPhone「设置 → 通用 → CarPlay 车载 → 其他汽车」点击车机即可直接配对，也可插副驾手套箱 USB-A 口有线直连。</span>
     </div>
 
     <div class="toggle-row">
@@ -558,6 +650,11 @@
       <button type="button" class="sw-track" id="wait-wireless-sw" role="switch" aria-checked="false" onclick="toggleWirelessUnified()">
         <span class="sw-thumb"></span>
       </button>
+    </div>
+
+    <div class="wait-quick-row">
+      <button type="button" class="btn sm" id="btn-wait-phones" onclick="openSettings('phones')">已配对手机</button>
+      <button type="button" class="btn sm oem-restore" id="btn-wait-restore-oem" onclick="restoreOemBtWireless()">恢复原车蓝牙与无线</button>
     </div>
   </div>
 </div>
@@ -594,6 +691,23 @@
           <button type="button" class="btn sm primary" id="btn-save-shared-wifi" onclick="saveSharedWifiConfig()">保存共享 Wi-Fi 配置</button>
           <button type="button" class="btn sm" onclick="clearSharedWifiOverride()">清空自定义（恢复自动识别）</button>
         </div>
+      </div>
+    </div>
+
+    <div class="sec-group" id="bt-phones-sec">
+      <div class="sec-head-row">
+        <div class="sec-lbl">已配对手机</div>
+        <button type="button" class="btn sm" id="btn-bt-discover" onclick="startBtDiscover()">允许新手机发现</button>
+      </div>
+      <div class="phone-list" id="bt-phones-list">
+        <div class="phone-empty">正在读取已配对手机…</div>
+      </div>
+      <div class="oem-restore-box">
+        <div class="oem-restore-text">
+          <div class="oem-restore-title">恢复原车蓝牙与无线</div>
+          <div class="oem-restore-sub" id="modal-restore-oem-sub">一键切回特斯拉原厂蓝牙与无线，快速重连旧设备（保留手套箱有线直连）</div>
+        </div>
+        <button type="button" class="btn sm oem-restore" id="btn-modal-restore-oem" onclick="restoreOemBtWireless()">一键恢复</button>
       </div>
     </div>
 
@@ -652,7 +766,7 @@
   'use strict';
   const API = 'http://127.0.0.1:49530';
   const WS_URL = 'ws://127.0.0.1:49530/ws';
-  const UI_VERSION = '1.0.18';
+  const UI_VERSION = '1.0.19';
   const WS_BACKOFF_MS = [400, 800, 1500, 2500];
   const KEYFRAME_MIN_INTERVAL_MS = 1500;
 
@@ -701,6 +815,7 @@
   let lastNightSent = null;
   let manualMfiOpen = false;
   let wirelessBusy = false;
+  let btPhoneBusy = false;
   let prefsSaving = false;
   let sharedSsidDirty = false;
   let usbRecoverBusy = false;
@@ -1881,11 +1996,177 @@
     document.querySelectorAll('#seg-audio button').forEach((b) => {
       b.classList.toggle('active', b.dataset.val === audioMode);
     });
+    renderPairedPhones(st);
+  }
+
+  function renderBtPairingBanner(st) {
+    const banner = document.getElementById('bt-pair-banner');
+    const titleEl = document.getElementById('bt-pair-title');
+    const codeEl = document.getElementById('bt-pair-code');
+    const subEl = document.getElementById('bt-pair-sub');
+    if (!banner || !titleEl || !codeEl || !subEl) return;
+    const p = st && st.bt_pairing_prompt;
+    if (!p) {
+      banner.classList.remove('show');
+      return;
+    }
+    banner.classList.add('show');
+    titleEl.textContent = '正在配对：' + (p.name || p.address || 'iPhone');
+    const actionsEl = document.getElementById('bt-pair-actions');
+    const acceptBtn = document.getElementById('btn-pair-accept');
+    const rejectBtn = document.getElementById('btn-pair-reject');
+    if (typeof p.passkey === 'number') {
+      codeEl.textContent = String(p.passkey).padStart(6, '0');
+    } else {
+      codeEl.textContent = '';
+    }
+    if (p.awaiting_confirm) {
+      subEl.textContent = '请核对 iPhone 配对码并点击「确认配对」，随后在手机上点击「配对」→「使用 CarPlay 车载」（' + (p.remaining_secs || 0) + 's）';
+      if (actionsEl) actionsEl.style.display = 'flex';
+      if (acceptBtn) acceptBtn.disabled = btPhoneBusy;
+      if (rejectBtn) rejectBtn.disabled = btPhoneBusy;
+    } else {
+      subEl.textContent = '请在 iPhone 弹窗点击「配对」→「使用 CarPlay 车载」（' + (p.remaining_secs || 0) + 's）';
+      if (actionsEl) actionsEl.style.display = 'none';
+    }
+  }
+
+  function renderPairedPhones(st) {
+    const listEl = document.getElementById('bt-phones-list');
+    const discBtn = document.getElementById('btn-bt-discover');
+    const waitPhonesBtn = document.getElementById('btn-wait-phones');
+    const waitRestoreBtn = document.getElementById('btn-wait-restore-oem');
+    const modalRestoreBtn = document.getElementById('btn-modal-restore-oem');
+    const modalRestoreSub = document.getElementById('modal-restore-oem-sub');
+
+    const wp = (st && st.wireless_probe) || {};
+    const ap = (st && st.car_ap) || {};
+    const wirelessOn = computeWirelessEnabled(st);
+    const btSwitching = wirelessBusy || !!wp.switching;
+    const phones = (st && Array.isArray(st.paired_phones)) ? st.paired_phones : [];
+
+    ['wait-wireless-sw', 'modal-wireless-sw'].forEach((id) => {
+      const sw = document.getElementById(id);
+      if (sw) sw.disabled = btSwitching || btPhoneBusy;
+    });
+
+    if (waitPhonesBtn) {
+      waitPhonesBtn.textContent = phones.length > 0 ? ('已配对手机 (' + phones.length + ')') : '已配对手机';
+    }
+    const canRestoreOem = wirelessOn || !!wp.native_bluez_overridden || !!ap.active;
+    if (waitRestoreBtn) {
+      waitRestoreBtn.disabled = btSwitching || btPhoneBusy || !canRestoreOem;
+      waitRestoreBtn.textContent = canRestoreOem ? '恢复原车蓝牙与无线' : '当前为原车蓝牙';
+    }
+    if (modalRestoreBtn) {
+      modalRestoreBtn.disabled = btSwitching || btPhoneBusy || !canRestoreOem;
+      modalRestoreBtn.textContent = canRestoreOem ? '一键恢复' : '已是原车';
+    }
+    if (modalRestoreSub) {
+      modalRestoreSub.textContent = canRestoreOem
+        ? '一键切回特斯拉原厂蓝牙与无线，快速重连旧设备（保留手套箱有线直连）'
+        : '当前已处于特斯拉原厂蓝牙状态，原有配对设备可直接连接';
+    }
+    if (discBtn) {
+      discBtn.disabled = btSwitching || btPhoneBusy || !wp.bluez_dbus_ready;
+      discBtn.textContent = wp.bluez_discoverable ? '可发现已开启' : '允许新手机发现';
+    }
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+    if (phones.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'phone-empty';
+      const alias = wp.adapter_alias || 'Tesla';
+      empty.textContent = wp.bluez_dbus_ready
+        ? ('暂无已配对手机：打开 iPhone「设置 → 通用 → CarPlay 车载 → 其他汽车」，点击「' + alias + '」即可直接配对。')
+        : '暂无已配对手机：开启上方「无线 CarPlay」后即可在 iPhone「设置 → 通用 → CarPlay 车载」直接发现并配对。';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    phones.forEach((ph) => {
+      const row = document.createElement('div');
+      row.className = 'phone-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'phone-meta';
+
+      const nameLine = document.createElement('div');
+      nameLine.className = 'phone-name-line';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'phone-name';
+      nameEl.textContent = ph.name || ph.address || 'iPhone';
+      nameLine.appendChild(nameEl);
+
+      const badge = document.createElement('span');
+      if (ph.streaming) {
+        badge.className = 'phone-badge ok';
+        badge.textContent = '投屏中';
+      } else if (ph.connected) {
+        badge.className = 'phone-badge accent';
+        badge.textContent = '已连接';
+      } else if (ph.offline_saved) {
+        badge.className = 'phone-badge warn';
+        badge.textContent = '已保存';
+      } else {
+        badge.className = 'phone-badge';
+        badge.textContent = '已配对';
+      }
+      nameLine.appendChild(badge);
+      meta.appendChild(nameLine);
+
+      const sub = document.createElement('div');
+      sub.className = 'phone-sub';
+      const subParts = [ph.address || ''];
+      if (ph.preferred) subParts.push('首选');
+      if (ph.offline_saved) subParts.push('开启无线后可连接');
+      sub.textContent = subParts.filter(Boolean).join(' · ');
+      meta.appendChild(sub);
+      row.appendChild(meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'phone-actions';
+
+      if (ph.streaming || ph.connected) {
+        const btnDisc = document.createElement('button');
+        btnDisc.type = 'button';
+        btnDisc.className = 'btn sm';
+        btnDisc.textContent = '断开';
+        btnDisc.disabled = btSwitching || btPhoneBusy;
+        btnDisc.onclick = () => window.disconnectPhone(ph.address, ph.name);
+        actions.appendChild(btnDisc);
+      } else {
+        const btnConn = document.createElement('button');
+        btnConn.type = 'button';
+        btnConn.className = 'btn sm primary';
+        btnConn.textContent = '连接';
+        btnConn.disabled = btSwitching || btPhoneBusy || ph.offline_saved || !wp.bluez_dbus_ready;
+        btnConn.onclick = () => window.connectPhone(ph.address, ph.name);
+        actions.appendChild(btnConn);
+      }
+
+      const btnForget = document.createElement('button');
+      btnForget.type = 'button';
+      btnForget.className = 'btn sm danger';
+      btnForget.textContent = '忽略';
+      btnForget.disabled = btSwitching || btPhoneBusy;
+      btnForget.onclick = () => window.forgetPhone(ph.address, ph.name);
+      actions.appendChild(btnForget);
+
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    });
   }
 
   async function pollStatus() {
     try {
-      const st = await apiFetch('/api/status');
+      const viewingWaiting = !document.hidden
+        && !manualMfiOpen
+        && !hasLiveVideo
+        && !(lastStatus && lastStatus.video && lastStatus.video.stream_active);
+      const st = await apiFetch(viewingWaiting ? '/api/status?ui_waiting=1' : '/api/status');
       const firstStatusLoad = !statusLoadedOnce;
       statusLoadedOnce = true;
       lastStatus = st;
@@ -2194,10 +2475,26 @@
         renderWiredGuide({ show: false });
       }
 
-      // Preserve first-time wired pairing hint for wireless / idle users without crowding active wired Trust steps
+      // Dynamic direct-pair guidance & SSP pairing confirmation banner
+      renderBtPairingBanner(st);
+      const firstPairText = document.getElementById('first-pair-text');
       if (firstPairNote) {
         firstPairNote.classList.toggle('hidden', showWiredGuide);
-        firstPairNote.classList.toggle('highlight', !hasPairedBefore);
+        firstPairNote.classList.toggle('highlight', !hasPairedBefore || (wirelessOn && !!wp.bluez_discoverable));
+      }
+      if (firstPairText) {
+        const btAlias = wp.adapter_alias || 'Tesla';
+        if (wirelessOn && btReady && wp.bluez_discoverable) {
+          firstPairText.textContent =
+            '直连配对：打开 iPhone「设置 → 通用 → CarPlay 车载 → 其他汽车」，点击「' + btAlias +
+            '」即可直接配对投屏；也支持手套箱 USB-A 口有线直连。';
+        } else if (wirelessOn && btReady) {
+          firstPairText.textContent =
+            '无线就绪：可在「已配对手机」中一键连接，或开启可发现后在 iPhone「设置 → 通用 → CarPlay 车载」点击「' + btAlias + '」配对。';
+        } else {
+          firstPairText.textContent =
+            '提示：开启下方「无线 CarPlay」后可直接在 iPhone「设置 → 通用 → CarPlay 车载」点击车机配对，或插入副驾手套箱 USB-A 口有线直连。';
+        }
       }
 
       // Live video teardown back to Idle
@@ -2235,12 +2532,18 @@
   }
 
   // ---- Modal & Settings Actions (Instant Apply) ----
-  window.openSettings = () => {
+  window.openSettings = (focusSection) => {
     releaseAllPointers();
     sharedSsidDirty = false;
     syncSettingsControls();
     syncRecoveryButtons();
     document.getElementById('settings-mask').classList.add('open');
+    if (focusSection === 'phones') {
+      const el = document.getElementById('bt-phones-sec');
+      if (el && typeof el.scrollIntoView === 'function') {
+        setTimeout(() => { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 40);
+      }
+    }
   };
   window.closeSettings = () => {
     document.getElementById('settings-mask').classList.remove('open');
@@ -2429,7 +2732,7 @@
   };
 
   window.toggleWirelessUnified = async () => {
-    if (wirelessBusy) return;
+    if (wirelessBusy || btPhoneBusy) return;
     const currentlyOn = computeWirelessEnabled(lastStatus);
     const enable = !currentlyOn;
     const isShared = getWifiChannelMode(lastStatus) === 'shared_wifi';
@@ -2455,6 +2758,160 @@
       }
     } catch (e) {
       showToast(e.message || '无线切换请求失败', 'err');
+    } finally {
+      wirelessBusy = false;
+      await pollStatus();
+    }
+  };
+
+  // ---- Paired Phones Management & One-Tap OEM Bluetooth Restore (v1.0.19) ----
+  window.connectPhone = async (address, name) => {
+    if (btPhoneBusy || wirelessBusy) return;
+    btPhoneBusy = true;
+    renderPairedPhones(lastStatus);
+    showToast('正在连接 ' + (name || address) + '…', '');
+    try {
+      const r = await apiFetch('/api/bt/connect', {
+        method: 'POST',
+        timeoutMs: 25000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address }),
+      });
+      if (r && r.ok) {
+        showToast(r.message || ('已发起连接 ' + (name || address)), 'ok');
+      } else {
+        showToast((r && r.error) || '连接手机失败', 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '连接手机请求失败', 'err');
+    } finally {
+      btPhoneBusy = false;
+      await pollStatus();
+    }
+  };
+
+  window.disconnectPhone = async (address, name) => {
+    if (btPhoneBusy || wirelessBusy) return;
+    btPhoneBusy = true;
+    renderPairedPhones(lastStatus);
+    showToast('正在断开 ' + (name || address) + '…', '');
+    try {
+      const r = await apiFetch('/api/bt/disconnect', {
+        method: 'POST',
+        timeoutMs: 15000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address }),
+      });
+      if (r && r.ok) {
+        showToast(r.message || '已断开该手机连接', 'ok');
+      } else {
+        showToast((r && r.error) || '断开连接失败', 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '断开连接请求失败', 'err');
+    } finally {
+      btPhoneBusy = false;
+      await pollStatus();
+    }
+  };
+
+  window.forgetPhone = async (address, name) => {
+    if (btPhoneBusy || wirelessBusy) return;
+    btPhoneBusy = true;
+    renderPairedPhones(lastStatus);
+    showToast('正在忽略 ' + (name || address) + '…', '');
+    try {
+      const r = await apiFetch('/api/bt/forget', {
+        method: 'POST',
+        timeoutMs: 15000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address }),
+      });
+      if (r && r.ok) {
+        showToast(r.message || '已忽略该手机配对记录', 'ok');
+      } else {
+        showToast((r && r.error) || '忽略手机失败', 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '忽略手机请求失败', 'err');
+    } finally {
+      btPhoneBusy = false;
+      await pollStatus();
+    }
+  };
+
+  window.startBtDiscover = async () => {
+    if (btPhoneBusy || wirelessBusy) return;
+    btPhoneBusy = true;
+    renderPairedPhones(lastStatus);
+    try {
+      const r = await apiFetch('/api/bt/discover', {
+        method: 'POST',
+        timeoutMs: 15000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ duration_secs: 180 }),
+      });
+      if (r && r.ok) {
+        showToast(r.message || '已开启可发现模式（180 秒），请在 iPhone CarPlay 车载中点击车机配对', 'ok');
+      } else {
+        showToast((r && r.error) || '开启可发现失败', 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '开启可发现请求失败', 'err');
+    } finally {
+      btPhoneBusy = false;
+      await pollStatus();
+    }
+  };
+
+  window.confirmBtPairing = async (accept) => {
+    if (btPhoneBusy) return;
+    const promptId = (lastStatus && lastStatus.bt_pairing_prompt && typeof lastStatus.bt_pairing_prompt.id === 'number')
+      ? lastStatus.bt_pairing_prompt.id
+      : null;
+    btPhoneBusy = true;
+    renderBtPairingBanner(lastStatus);
+    try {
+      const payload = { accept: !!accept };
+      if (promptId !== null) payload.id = promptId;
+      const r = await apiFetch('/api/bt/pair-confirm', {
+        method: 'POST',
+        timeoutMs: 12000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (r && r.ok) {
+        showToast(r.message || (accept ? '已确认配对' : '已拒绝配对'), accept ? 'ok' : '');
+      } else {
+        showToast((r && r.error) || '配对确认失败', 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '配对确认请求失败', 'err');
+    } finally {
+      btPhoneBusy = false;
+      await pollStatus();
+    }
+  };
+
+  window.restoreOemBtWireless = async () => {
+    if (wirelessBusy || btPhoneBusy) return;
+    wirelessBusy = true;
+    renderPairedPhones(lastStatus);
+    showToast('正在恢复特斯拉原车蓝牙与无线状态（约 5 秒）…', '');
+    try {
+      const r = await apiFetch('/api/bt/restore-oem', {
+        method: 'POST',
+        timeoutMs: 45000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (r && r.ok) {
+        showToast(r.message || '已恢复特斯拉原车蓝牙与无线状态', 'ok');
+      } else {
+        showToast((r && r.error) || '恢复原车蓝牙失败', 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '恢复原车蓝牙请求失败', 'err');
     } finally {
       wirelessBusy = false;
       await pollStatus();

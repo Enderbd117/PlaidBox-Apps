@@ -1086,13 +1086,149 @@ fn selftest_s3_resume_detector() -> Result<(), String> {
     Ok(())
 }
 
+fn selftest_known_phones_and_bt_guards() -> Result<(), String> {
+    use crate::bt_tesla::{
+        BtSharedRuntime, KnownPhonesStore, mgmt_set_dev_class_cmd, normalize_bt_mac,
+        parse_mgmt_set_dev_class_event,
+    };
+
+    if mgmt_set_dev_class_cmd(0) != [0x0e, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x20] {
+        return Err("MGMT_OP_SET_DEV_CLASS Car Audio payload mismatch".to_owned());
+    }
+    if parse_mgmt_set_dev_class_event(&[0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x0e, 0x00, 0x00]) != Some(true) {
+        return Err("CMD_COMPLETE status=0 should parse as Some(true)".to_owned());
+    }
+    if parse_mgmt_set_dev_class_event(&[0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x0e, 0x00, 0x0c]) != Some(false) {
+        return Err("CMD_COMPLETE non-zero status should parse as Some(false)".to_owned());
+    }
+    if parse_mgmt_set_dev_class_event(&[0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x0e, 0x00, 0x0b]) != Some(false) {
+        return Err("CMD_STATUS (0x0002) should parse as Some(false)".to_owned());
+    }
+    if parse_mgmt_set_dev_class_event(&[0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x05, 0x00, 0x00]).is_some() {
+        return Err("unrelated MGMT opcode should be ignored".to_owned());
+    }
+
+    let norm = normalize_bt_mac("aa:bb:cc:11:22:33").map_err(|e| format!("valid mac rejected: {e}"))?;
+    if norm != "AA:BB:CC:11:22:33" {
+        return Err(format!("unexpected normalized mac: {norm}"));
+    }
+    if normalize_bt_mac("00:00:00:00:00:00").is_ok() {
+        return Err("all-zero mac should be rejected".to_owned());
+    }
+    if normalize_bt_mac("../../etc/passwd").is_ok()
+        || normalize_bt_mac("AA:BB:CC:DD:EE").is_ok()
+        || normalize_bt_mac("+1:+2:+3:+4:+5:+6").is_ok()
+    {
+        return Err("malformed mac should be rejected".to_owned());
+    }
+
+    if !crate::is_allowed_local_origin("http://127.0.0.1:49508")
+        || !crate::is_allowed_local_origin("http://localhost:49508")
+        || !crate::is_allowed_local_origin("http://[::1]:49508")
+        || crate::is_allowed_local_origin("null")
+        || crate::is_allowed_local_origin("https://evil.example")
+        || crate::is_allowed_local_origin("http://127.0.0.1.evil.example")
+        || crate::is_allowed_local_origin("http://127.0.0.1@evil.example")
+        || crate::is_allowed_local_origin("http://127.0.0.1:abc")
+        || crate::is_allowed_local_origin("http://127.0.0.1:49508/extra")
+    {
+        return Err("local origin validator mismatch".to_owned());
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "carplay_known_phones_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let store_path = dir.join("known_phones.json");
+
+    {
+        let store = KnownPhonesStore::load(store_path.clone());
+        store.upsert("aa:bb:cc:dd:ee:01", "Alice iPhone", true);
+        store.upsert("AA:BB:CC:DD:EE:02", "Bob iPhone", false);
+        store.upsert("aa:bb:cc:dd:ee:01", "Alice iPhone 16 Pro", false);
+        let list = store.list();
+        let alice = list
+            .iter()
+            .find(|r| r.address == "AA:BB:CC:DD:EE:01")
+            .ok_or_else(|| "Alice missing after upsert".to_owned())?;
+        if alice.name != "Alice iPhone 16 Pro" || !alice.iap2 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("Alice record corrupted: {alice:?}"));
+        }
+        // Flash-wear guard: identical upsert within 1 hour must NOT rewrite file on disk
+        let sentinel = std::fs::read(&store_path).map_err(|e| format!("read known_phones failed: {e}"))?;
+        std::fs::write(&store_path, b"NO_REWRITE_SENTINEL").map_err(|e| format!("write sentinel failed: {e}"))?;
+        store.upsert("aa:bb:cc:dd:ee:01", "Alice iPhone 16 Pro", true);
+        let after_noop = std::fs::read(&store_path).map_err(|e| format!("read sentinel failed: {e}"))?;
+        if after_noop != b"NO_REWRITE_SENTINEL" {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("identical upsert unnecessarily rewrote known_phones.json (eMMC flash wear)".to_owned());
+        }
+        std::fs::write(&store_path, &sentinel).map_err(|e| format!("restore known_phones failed: {e}"))?;
+    }
+
+    // Reload from disk and verify persistence + forget
+    {
+        let reloaded = KnownPhonesStore::load(store_path.clone());
+        if reloaded.name_for("aa:bb:cc:dd:ee:01").as_deref() != Some("Alice iPhone 16 Pro") {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("reloaded store missing persisted Alice name".to_owned());
+        }
+        if !reloaded.remove("AA:BB:CC:DD:EE:01") {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("remove Alice returned false".to_owned());
+        }
+    }
+    {
+        let reloaded2 = KnownPhonesStore::load(store_path.clone());
+        if reloaded2.name_for("AA:BB:CC:DD:EE:01").is_some()
+            || reloaded2.name_for("AA:BB:CC:DD:EE:02").as_deref() != Some("Bob iPhone")
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("post-forget persistence mismatch".to_owned());
+        }
+    }
+
+    // Verify 45s disconnect hold and 1.2s fresh-pair inbound grace windows
+    let rt = BtSharedRuntime::new(store_path);
+    let t0 = Instant::now();
+    rt.mark_disconnect_hold_at("aa:bb:cc:dd:ee:02", t0);
+    if !rt.is_disconnect_held_at("AA:BB:CC:DD:EE:02", t0 + Duration::from_secs(44)) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("disconnect hold expired before 45s".to_owned());
+    }
+    if rt.is_disconnect_held_at("AA:BB:CC:DD:EE:02", t0 + Duration::from_secs(46)) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("disconnect hold did not expire after 45s".to_owned());
+    }
+
+    rt.mark_fresh_paired_at("aa:bb:cc:dd:ee:03", t0);
+    if !rt.is_fresh_pair_grace_active_at("AA:BB:CC:DD:EE:03", t0 + Duration::from_millis(500)) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("fresh-pair inbound grace expired too early".to_owned());
+    }
+    if rt.is_fresh_pair_grace_active_at("AA:BB:CC:DD:EE:03", t0 + Duration::from_millis(1_300)) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("fresh-pair inbound grace did not expire after 1.2s".to_owned());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`),
 /// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict, corrupt pairrecord
 /// self-heal, wired-priority phase arbitration, media sink reset, diag redaction,
-/// shared Wi-Fi prefs, S3 Bluetooth hooks, and `1.0.18` version invariants.
+/// shared Wi-Fi prefs, S3 Bluetooth hooks, paired-phone guards, and `1.0.19` version invariants.
 pub fn run_cli_selftest() -> Result<String, String> {
-    if VERSION != "1.0.18" {
-        return Err(format!("expected carplay-d VERSION 1.0.18, got {VERSION}"));
+    if VERSION != "1.0.19" {
+        return Err(format!("expected carplay-d VERSION 1.0.19, got {VERSION}"));
     }
     selftest_diag_redaction().map_err(|e| format!("diag redaction selftest failed: {e}"))?;
     selftest_pair_records().map_err(|e| format!("pairrecord selftest failed: {e}"))?;
@@ -1101,13 +1237,14 @@ pub fn run_cli_selftest() -> Result<String, String> {
     selftest_shared_wifi_prefs().map_err(|e| format!("shared wifi prefs selftest failed: {e}"))?;
     selftest_bt_power_script_patching().map_err(|e| format!("bt-power patch selftest failed: {e}"))?;
     selftest_s3_resume_detector().map_err(|e| format!("s3 resume detector selftest failed: {e}"))?;
+    selftest_known_phones_and_bt_guards().map_err(|e| format!("known phones/bt guards selftest failed: {e}"))?;
     let wired_frames = run_single_loopback(true).map_err(|e| format!("wired loopback failed: {e}"))?;
     let wireless_frames = run_single_loopback(false).map_err(|e| format!("wireless loopback failed: {e}"))?;
     crate::media_ws::selftest_audio_pipeline().map_err(|e| format!("audio pipeline selftest failed: {e}"))?;
     crate::mdns_tesla::run_mdns_conflict_selftest().map_err(|e| format!("raw mdns conflict selftest failed: {e}"))?;
     crate::car_ap::selftest_dhcp_packet().map_err(|e| format!("routerless dhcp selftest failed: {e}"))?;
     Ok(format!(
-        "CARPLAY_SELFTEST_OK ver={VERSION} wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) pairrecord=selfheal arbiter=wired-prio media=gen-reset audio=aac+lpcm mdns5353=pass dhcp=routerless sharedwifi=pass s3bt=pass mfi=ecdsa-p256 hid=2finger"
+        "CARPLAY_SELFTEST_OK ver={VERSION} wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) pairrecord=selfheal arbiter=wired-prio media=gen-reset audio=aac+lpcm mdns5353=pass dhcp=routerless sharedwifi=pass s3bt=pass btphones=pass mfi=ecdsa-p256 hid=2finger"
     ))
 }
 
@@ -1116,8 +1253,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_is_1_0_18() {
-        assert_eq!(VERSION, "1.0.18");
+    fn version_is_1_0_19() {
+        assert_eq!(VERSION, "1.0.19");
+    }
+
+    #[test]
+    fn known_phones_store_persist_merge_and_forget() {
+        assert_eq!(selftest_known_phones_and_bt_guards(), Ok(()));
     }
 
     #[test]

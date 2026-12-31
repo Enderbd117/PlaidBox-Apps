@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.18",
+  "version": "1.0.19",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#3e6ae1,#1d4ed8)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.18 修复无线防火墙清理在无 ip6_tables 内核模块的车机（如 mrb/ice）上刷屏 modprobe 与 CARPLAY_WLAN_IN 报错噪音的问题：iptables/ip6tables 统一增加 -w 2 锁等待并静默 stdio，无 ip6_tables 时提前跳过避免重复触发 modprobe；完整保留 v1.0.17 共享 Wi-Fi 双通道切换与 S3 休眠唤醒蓝牙自愈。",
+  "changelog": "v1.0.19 全面升级无线 CarPlay 蓝牙直连与设备管理：1）向 BlueZ 注册 CarPlay 车机服务 (d31fbf50-...) 与 Accessory iAP2 RFCOMM 服务端 (decacaff) + Car Audio 广播类 + 自动 SSP 配对代理，待机页直接广播至 iPhone「设置 → 通用 → CarPlay 车载 → 其他汽车」，手机可直接点击配对秒连（无需先插线）；2）待机页与设置新增一键「恢复原车蓝牙」按钮，随时恢复原厂蓝牙栈连接之前配对的原车旧设备；3）设置页新增「已配对手机管理」，支持查看所有已配对/附近 iPhone 并一键连接、断开或忽略设备。",
   "compatibility": {
     "platforms": [
       "infoz"

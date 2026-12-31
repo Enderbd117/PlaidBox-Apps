@@ -12,29 +12,40 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cars_platform::{Bluetooth, PairedDevice, PairingObserver, PairingPrompt, RfcommLink};
-use parking_lot::Mutex;
-use serde::Serialize;
+use cars_platform::{Bluetooth, PairedDevice, PairingObserver, RfcommLink};
+use parking_lot::{Condvar, Mutex};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zbus::zvariant::OwnedValue;
+use zbus::interface;
+use zbus::zvariant::{ObjectPath, OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 const AF_BLUETOOTH: libc::c_int = 31;
 const BTPROTO_L2CAP: libc::c_int = 0;
 const BTPROTO_HCI: libc::c_int = 1;
 const BTPROTO_RFCOMM: libc::c_int = 3;
+const HCI_DEV_NONE: u16 = 0xffff;
+const HCI_CHANNEL_CONTROL: u16 = 3;
+const MGMT_OP_SET_DEV_CLASS: u16 = 0x000e;
 const HCIDEVUP: libc::Ioctl = 0x4004_48c9u32 as libc::Ioctl;
 const HCIDEVDOWN: libc::Ioctl = 0x4004_48cau32 as libc::Ioctl;
 const HCIGETDEVINFO: libc::Ioctl = 0x8004_48d3u32 as libc::Ioctl;
 const HCI_FLAG_UP: u32 = 1 << 0;
-const IAP2_UUID_STR: &str = "00000000-deca-fade-deca-deafdecacafe";
+pub const IAP2_UUID_STR: &str = "00000000-deca-fade-deca-deafdecacafe";
+pub const IAP2_ACCESSORY_UUID_STR: &str = "00000000-deca-fade-deca-deafdecacaff";
+pub const CARPLAY_VEHICLE_UUID_STR: &str = "d31fbf50-5d57-2797-a240-41cd484388ec";
+pub const CARPLAY_IPHONE_UUID_STR: &str = "2d8d2466-e14d-451c-88bc-7301abea291a";
+const PNP_INFO_UUID_STR: &str = "00001200-0000-1000-8000-00805f9b34fb";
+const PROFILE_IAP2_PATH: &str = "/org/plaidbox/carplay/iap2_accessory";
+const PROFILE_CARPLAY_PATH: &str = "/org/plaidbox/carplay/vehicle_service";
+const AGENT_PATH: &str = "/org/plaidbox/carplay/agent";
 const BT_TYPE_STAGE_PATH: &str = "/run/appstore/bt-type-bluez";
 const BT_POWER_MCU_STAGE_PATH: &str = "/run/appstore/bt-power-mcu-bluez";
 const BT_POWER_TCU_STAGE_PATH: &str = "/run/appstore/bt-power-tcu-bluez";
@@ -46,6 +57,7 @@ const CARPLAY_RUN_BIN: &str = "/run/appstore/bin/carplay-d";
 static VHCI_RUNNING: AtomicBool = AtomicBool::new(false);
 static NATIVE_BT_SWITCH_LOCK: Mutex<()> = Mutex::new(());
 static NATIVE_BT_SWITCHING: AtomicBool = AtomicBool::new(false);
+static NATIVE_FRONT_BLUEZ_CACHED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_native_bt_switching() -> bool {
     NATIVE_BT_SWITCHING.load(Ordering::Acquire)
@@ -118,6 +130,13 @@ struct SockAddrL2 {
 }
 
 #[repr(C)]
+struct SockAddrHci {
+    hci_family: libc::sa_family_t,
+    hci_dev: u16,
+    hci_channel: u16,
+}
+
+#[repr(C)]
 struct HciDevInfoRaw {
     dev_id: u16,
     name: [u8; 8],
@@ -132,11 +151,13 @@ pub struct TeslaWirelessProbe {
     pub oem_btd_running: bool,
     pub bluez_dbus_ready: bool,
     pub bluez_adapter_powered: bool,
+    pub bluez_discoverable: bool,
     pub native_bluez_supported: bool,
     pub native_bluez_active: bool,
     pub native_bluez_overridden: bool,
     pub switching: bool,
     pub adapter_alias: Option<String>,
+    pub adapter_class: Option<u32>,
     pub vhci_available: bool,
     pub hci_adapters: Vec<String>,
     pub usb_bt_dongles: Vec<String>,
@@ -158,6 +179,393 @@ pub struct BtDeviceInfo {
     pub rssi: Option<i16>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KnownPhoneRecord {
+    pub address: String,
+    pub name: String,
+    #[serde(default)]
+    pub iap2: bool,
+    #[serde(default)]
+    pub last_seen: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ManagedPhoneInfo {
+    pub address: String,
+    pub name: String,
+    pub paired: bool,
+    pub connected: bool,
+    pub trusted: bool,
+    pub iap2: bool,
+    pub preferred: bool,
+    pub streaming: bool,
+    pub offline_saved: bool,
+    pub rssi: Option<i16>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BtPairingPromptInfo {
+    pub id: u64,
+    pub address: String,
+    pub name: String,
+    pub passkey: Option<u32>,
+    pub awaiting_confirm: bool,
+    pub remaining_secs: u64,
+}
+
+pub fn normalize_bt_mac(s: &str) -> Result<String, String> {
+    let trimmed = s.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 6 {
+        return Err("无效的蓝牙 MAC 地址格式".to_owned());
+    }
+    let mut octets = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        if p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("无效的蓝牙 MAC 地址字节".to_owned());
+        }
+        octets[i] = u8::from_str_radix(p, 16).map_err(|_| "无效的蓝牙 MAC 十六进制字符".to_owned())?;
+    }
+    if octets == [0u8; 6] {
+        return Err("蓝牙 MAC 地址不能为全零".to_owned());
+    }
+    Ok(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn mac_from_bluez_dev_path(path: &str) -> Option<String> {
+    let tail = path.rsplit('/').next()?;
+    let raw = tail.strip_prefix("dev_")?;
+    let colon = raw.replace('_', ":");
+    normalize_bt_mac(&colon).ok()
+}
+
+pub(crate) const fn mgmt_set_dev_class_cmd(hci_idx: u16) -> [u8; 8] {
+    [
+        (MGMT_OP_SET_DEV_CLASS & 0xff) as u8,
+        (MGMT_OP_SET_DEV_CLASS >> 8) as u8,
+        (hci_idx & 0xff) as u8,
+        (hci_idx >> 8) as u8,
+        0x02,
+        0x00,
+        0x04, // Major Device Class: Audio/Video (0x04)
+        0x20, // Minor Device Class: Car Audio (8 << 2 = 0x20, low 2 format bits == 0)
+    ]
+}
+
+/// Parses a Linux Bluetooth MGMT reply event for `MGMT_OP_SET_DEV_CLASS` (`0x000e`).
+/// Returns `Some(true)` on `MGMT_EV_CMD_COMPLETE (0x0001)` with status `0`,
+/// `Some(false)` on non-zero `CMD_COMPLETE` or `MGMT_EV_CMD_STATUS (0x0002)`,
+/// and `None` for unrelated events.
+pub(crate) fn parse_mgmt_set_dev_class_event(pkt: &[u8]) -> Option<bool> {
+    if pkt.len() < 9 {
+        return None;
+    }
+    let ev = u16::from_le_bytes([pkt[0], pkt[1]]);
+    let op = u16::from_le_bytes([pkt[6], pkt[7]]);
+    if op != MGMT_OP_SET_DEV_CLASS {
+        return None;
+    }
+    match ev {
+        0x0001 => Some(pkt[8] == 0),
+        0x0002 => Some(false),
+        _ => None,
+    }
+}
+
+/// Sets the Bluetooth controller's Major/Minor Class of Device via Linux HCI Management API
+/// (`MGMT_OP_SET_DEV_CLASS = 0x000e`) to **Audio/Video: Car Audio** (`major = 0x04`, `minor = 0x20`).
+/// Kernel automatically combines registered SDP service class bits (`0x240420`), ensuring iOS
+/// Settings -> General -> CarPlay -> Available Cars classifies this adapter as a vehicle head unit.
+pub fn set_hci_car_audio_class(hci_idx: u16) -> bool {
+    let fd = unsafe {
+        libc::socket(
+            AF_BLUETOOTH,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            BTPROTO_HCI,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let _guard = unsafe { OwnedFd::from_raw_fd(fd) };
+    let sa = SockAddrHci {
+        hci_family: AF_BLUETOOTH as libc::sa_family_t,
+        hci_dev: HCI_DEV_NONE,
+        hci_channel: HCI_CHANNEL_CONTROL,
+    };
+    if unsafe {
+        libc::bind(
+            fd,
+            (&sa as *const SockAddrHci).cast(),
+            std::mem::size_of::<SockAddrHci>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return false;
+    }
+    let cmd = mgmt_set_dev_class_cmd(hci_idx);
+    let wn = unsafe { libc::write(fd, cmd.as_ptr().cast(), cmd.len()) };
+    if wn != cmd.len() as isize {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .clamp(1, 250) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let pr = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if pr <= 0 {
+            break;
+        }
+        let mut resp = [0u8; 64];
+        let n = unsafe { libc::read(fd, resp.as_mut_ptr().cast(), resp.len()) };
+        if n <= 0 {
+            break;
+        }
+        if let Some(ok) = parse_mgmt_set_dev_class_event(&resp[..(n as usize)]) {
+            return ok;
+        }
+    }
+    false
+}
+
+const KNOWN_PHONES_LAST_SEEN_PERSIST_INTERVAL_SECS: u64 = 3_600;
+
+pub(crate) struct KnownPhonesStore {
+    path: PathBuf,
+    records: Mutex<Vec<KnownPhoneRecord>>,
+    io_lock: Mutex<()>,
+    save_seq: AtomicU64,
+}
+
+impl KnownPhonesStore {
+    pub(crate) fn load(path: PathBuf) -> Self {
+        let mut recs: Vec<KnownPhoneRecord> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        recs.retain_mut(|r| match normalize_bt_mac(&r.address) {
+            Ok(norm) => {
+                r.address = norm;
+                if r.name.trim().is_empty() {
+                    r.name = r.address.clone();
+                }
+                true
+            }
+            Err(_) => false,
+        });
+        if recs.is_empty() {
+            recs = scan_bluez_disk_paired_phones();
+        }
+        Self {
+            path,
+            records: Mutex::new(recs),
+            io_lock: Mutex::new(()),
+            save_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn upsert(&self, address: &str, name: &str, iap2: bool) {
+        let Ok(mac) = normalize_bt_mac(address) else {
+            return;
+        };
+        let clean_name = name.trim();
+        let now = unix_now_secs();
+        let dirty = {
+            let mut g = self.records.lock();
+            let dirty = if let Some(existing) = g.iter_mut().find(|r| r.address.eq_ignore_ascii_case(&mac)) {
+                let mut changed = false;
+                if !clean_name.is_empty()
+                    && !clean_name.eq_ignore_ascii_case(&mac)
+                    && existing.name != clean_name
+                {
+                    existing.name = clean_name.to_owned();
+                    changed = true;
+                }
+                if iap2 && !existing.iap2 {
+                    existing.iap2 = true;
+                    changed = true;
+                }
+                if existing.last_seen == 0
+                    || now.saturating_sub(existing.last_seen) >= KNOWN_PHONES_LAST_SEEN_PERSIST_INTERVAL_SECS
+                {
+                    existing.last_seen = now;
+                    changed = true;
+                }
+                changed
+            } else {
+                g.push(KnownPhoneRecord {
+                    address: mac.clone(),
+                    name: if clean_name.is_empty() {
+                        mac
+                    } else {
+                        clean_name.to_owned()
+                    },
+                    iap2,
+                    last_seen: now,
+                });
+                true
+            };
+            if dirty {
+                g.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+                if g.len() > 32 {
+                    g.truncate(32);
+                }
+            }
+            dirty
+        };
+        if dirty {
+            self.persist_current();
+        }
+    }
+
+    pub(crate) fn remove(&self, address: &str) -> bool {
+        let Ok(mac) = normalize_bt_mac(address) else {
+            return false;
+        };
+        let removed = {
+            let mut g = self.records.lock();
+            let before = g.len();
+            g.retain(|r| !r.address.eq_ignore_ascii_case(&mac));
+            g.len() != before
+        };
+        if removed {
+            self.persist_current();
+        }
+        removed
+    }
+
+    pub(crate) fn list(&self) -> Vec<KnownPhoneRecord> {
+        self.records.lock().clone()
+    }
+
+    pub(crate) fn name_for(&self, address: &str) -> Option<String> {
+        let mac = normalize_bt_mac(address).ok()?;
+        self.records
+            .lock()
+            .iter()
+            .find(|r| r.address.eq_ignore_ascii_case(&mac))
+            .map(|r| r.name.clone())
+    }
+
+    pub(crate) fn contains(&self, address: &str) -> bool {
+        let Ok(mac) = normalize_bt_mac(address) else {
+            return false;
+        };
+        self.records
+            .lock()
+            .iter()
+            .any(|r| r.address.eq_ignore_ascii_case(&mac))
+    }
+
+    fn persist_current(&self) {
+        let _io = self.io_lock.lock();
+        let snapshot = self.records.lock().clone();
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let Ok(json) = serde_json::to_string_pretty(&snapshot) else {
+            return;
+        };
+        let seq = self.save_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        if fs::write(&tmp, json).is_ok() {
+            if fs::rename(&tmp, &self.path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Best-effort read of previously paired phones from BlueZ's on-disk `/var/lib/bluetooth/*/*/info`
+/// when `known_phones.json` does not exist yet (e.g. upgrading from v1.0.18).
+fn scan_bluez_disk_paired_phones() -> Vec<KnownPhoneRecord> {
+    let mut out = Vec::new();
+    let Ok(adapters) = fs::read_dir("/var/lib/bluetooth") else {
+        return out;
+    };
+    for ad in adapters.flatten() {
+        let ad_path = ad.path();
+        if !ad_path.is_dir() {
+            continue;
+        }
+        let Ok(devs) = fs::read_dir(&ad_path) else {
+            continue;
+        };
+        for dev in devs.flatten() {
+            let Ok(mac) = normalize_bt_mac(&dev.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let info_path = dev.path().join("info");
+            let Ok(raw) = fs::read_to_string(&info_path) else {
+                continue;
+            };
+            // Must have a LinkKey (actually paired)
+            if !raw.contains("[LinkKey]") {
+                continue;
+            }
+            let mut name = String::new();
+            let mut iap2 = false;
+            let mut looks_phone = false;
+            for line in raw.lines() {
+                let l = line.trim();
+                if let Some(v) = l.strip_prefix("Alias=") {
+                    if !v.trim().is_empty() {
+                        name = v.trim().to_owned();
+                    }
+                } else if let Some(v) = l.strip_prefix("Name=") {
+                    if name.is_empty() && !v.trim().is_empty() {
+                        name = v.trim().to_owned();
+                    }
+                } else if l.to_ascii_lowercase().contains("deca-fade-deca-deafdecacafe")
+                    || l.to_ascii_lowercase().contains("2d8d2466-e14d-451c-88bc-7301abea291a")
+                {
+                    iap2 = true;
+                } else if let Some(v) = l.strip_prefix("Class=") {
+                    if let Ok(cls) = u32::from_str_radix(v.trim().trim_start_matches("0x"), 16) {
+                        if ((cls >> 8) & 0x1f) == 0x02 {
+                            looks_phone = true;
+                        }
+                    }
+                } else if l.contains("Vendor=004C") || l.contains("Vendor=05AC") {
+                    looks_phone = true;
+                }
+            }
+            if iap2 || looks_phone || name.to_ascii_lowercase().contains("iphone") {
+                if !out.iter().any(|r: &KnownPhoneRecord| r.address == mac) {
+                    out.push(KnownPhoneRecord {
+                        address: mac.clone(),
+                        name: if name.is_empty() { mac } else { name },
+                        iap2,
+                        last_seen: 0,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 fn is_mountpoint(target: &str) -> bool {
     fs::read_to_string("/proc/mounts")
         .map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(target)))
@@ -166,6 +574,12 @@ fn is_mountpoint(target: &str) -> bool {
 
 fn is_bt_type_bind_mounted() -> bool {
     is_mountpoint("/usr/bin/bt-type")
+}
+
+pub fn has_native_bluez_bind_mounts() -> bool {
+    is_mountpoint("/usr/bin/bt-type")
+        || is_mountpoint("/usr/bin/bt-power-mcu")
+        || is_mountpoint("/usr/bin/bt-power-tcu")
 }
 
 fn list_uart_hci_adapters() -> Vec<String> {
@@ -536,7 +950,7 @@ fn is_native_bluez_supported(tesla_bt_type: &str) -> bool {
 }
 
 pub fn is_native_front_bluez() -> bool {
-    Command::new("/usr/bin/bt-type")
+    let val = Command::new("/usr/bin/bt-type")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -545,7 +959,9 @@ pub fn is_native_front_bluez() -> bool {
             let t = s.trim();
             t == "bluez" || t.starts_with("bluez-")
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    NATIVE_FRONT_BLUEZ_CACHED.store(val, Ordering::Release);
+    val
 }
 
 fn front_adapter() -> Option<String> {
@@ -635,13 +1051,14 @@ fn has_bluez_adapter_sync() -> bool {
     first_bluez_adapter_path_sync().is_some()
 }
 
-/// Checks whether a BlueZ `org.bluez.Adapter1` is exported on system D-Bus and whether `Powered == true`.
-pub fn check_bluez_adapter_powered_sync() -> (bool, bool) {
+/// Checks whether a BlueZ `org.bluez.Adapter1` is exported on system D-Bus and reads
+/// `(has_adapter, powered, discoverable, class_of_device)`.
+pub fn check_bluez_adapter_state_sync() -> (bool, bool, bool, Option<u32>) {
     let Some(sock) = system_dbus_socket_path() else {
-        return (false, false);
+        return (false, false, false, None);
     };
     let Some(adapter_path) = first_bluez_adapter_path_sync() else {
-        return (false, false);
+        return (false, false, false, None);
     };
     let Ok(out) = Command::new("/usr/bin/dbus-send")
         .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
@@ -652,28 +1069,128 @@ pub fn check_bluez_adapter_powered_sync() -> (bool, bool) {
             "--type=method_call",
             "--print-reply",
             &adapter_path,
-            "org.freedesktop.DBus.Properties.Get",
+            "org.freedesktop.DBus.Properties.GetAll",
             "string:org.bluez.Adapter1",
-            "string:Powered",
         ])
         .output()
     else {
-        return (true, false);
+        return (true, false, false, None);
     };
     if !out.status.success() {
-        return (true, false);
+        return (true, false, false, None);
     }
     let txt = String::from_utf8_lossy(&out.stdout);
-    (true, txt.contains("boolean true"))
+    let mut powered = false;
+    let mut discoverable = false;
+    let mut class_val = None;
+    let lines: Vec<&str> = txt.lines().collect();
+    for i in 0..lines.len() {
+        let cur = lines[i].trim();
+        let next = lines.get(i + 1).map(|s| s.trim()).unwrap_or("");
+        if cur == "string \"Powered\"" {
+            powered = next.contains("boolean true");
+        } else if cur == "string \"Discoverable\"" {
+            discoverable = next.contains("boolean true");
+        } else if cur == "string \"Class\"" {
+            if let Some(num_s) = next.split_whitespace().last() {
+                if let Ok(v) = num_s.parse::<u32>() {
+                    class_val = Some(v);
+                }
+            }
+        }
+    }
+    (true, powered, discoverable, class_val)
+}
+
+/// Checks whether a BlueZ `org.bluez.Adapter1` is exported on system D-Bus and whether `Powered == true`.
+pub fn check_bluez_adapter_powered_sync() -> (bool, bool) {
+    let (has_adapter, powered, _, _) = check_bluez_adapter_state_sync();
+    (has_adapter, powered)
+}
+
+fn dbus_set_adapter_prop(sock: &str, adapter_path: &str, prop: &str, typed_val: &str) {
+    let _ = Command::new("/usr/bin/dbus-send")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
+        .args([
+            "--system",
+            "--reply-timeout=2000",
+            "--dest=org.bluez",
+            "--type=method_call",
+            "--print-reply",
+            adapter_path,
+            "org.freedesktop.DBus.Properties.Set",
+            "string:org.bluez.Adapter1",
+            &format!("string:{prop}"),
+            typed_val,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Ensures the active BlueZ adapter is powered ON, set to Car Audio class (`0x..0420`),
+/// and toggles bounded `Discoverable` (`DiscoverableTimeout = 180s`) so iOS
+/// `Settings -> General -> CarPlay -> Available Cars` can discover and pair while the
+/// CarPlay Waiting Card or explicit discovery window is active.
+pub fn set_bluez_discoverable_sync(discoverable: bool) -> bool {
+    let Some(sock) = system_dbus_socket_path() else {
+        return false;
+    };
+    let Some(adapter_path) = first_bluez_adapter_path_sync() else {
+        return false;
+    };
+    if let Some(hci_name) = adapter_path.rsplit('/').next() {
+        if let Some(idx) = hci_index(hci_name) {
+            hci_dev_set_up(idx, true);
+        }
+    }
+    dbus_set_adapter_prop(sock, &adapter_path, "Powered", "variant:boolean:true");
+    if let Some(idx) = adapter_path.rsplit('/').next().and_then(hci_index) {
+        if idx >= 0 && idx <= u16::MAX as libc::c_int {
+            let _ = set_hci_car_audio_class(idx as u16);
+        }
+    }
+    dbus_set_adapter_prop(sock, &adapter_path, "PairableTimeout", "variant:uint32:0");
+    dbus_set_adapter_prop(sock, &adapter_path, "Pairable", "variant:boolean:true");
+    dbus_set_adapter_prop(sock, &adapter_path, "DiscoverableTimeout", "variant:uint32:180");
+    dbus_set_adapter_prop(
+        sock,
+        &adapter_path,
+        "Discoverable",
+        if discoverable {
+            "variant:boolean:true"
+        } else {
+            "variant:boolean:false"
+        },
+    );
+    // For isolated USB Bluetooth dongles (not sharing Tesla's native btd adapter), give a clear
+    // CarPlay name instead of generic "BlueZ 5.77" / "Linux". Never rename Tesla's native adapter.
+    if !is_native_front_bluez() {
+        let alias = read_bluez_adapter_alias_sync().unwrap_or_default();
+        let low = alias.to_ascii_lowercase();
+        if alias.is_empty() || low.starts_with("bluez") || low.starts_with("linux") || low == "infoz" {
+            dbus_set_adapter_prop(sock, &adapter_path, "Alias", "variant:string:PlaidBox CarPlay");
+        }
+    }
+    let (_, powered, now_disc, _) = check_bluez_adapter_state_sync();
+    powered && (!discoverable || now_disc)
 }
 
 /// Ensures the active BlueZ adapter is powered ON (`HCIDEVUP` + D-Bus `Powered=true` + `Pairable=true`).
 pub fn ensure_bluez_adapter_powered_sync() -> bool {
-    let (has_adapter, powered) = check_bluez_adapter_powered_sync();
+    let (has_adapter, powered, _, _) = check_bluez_adapter_state_sync();
     if !has_adapter {
         return false;
     }
     if powered {
+        if let Some(adapter_path) = first_bluez_adapter_path_sync() {
+            if let Some(idx) = adapter_path.rsplit('/').next().and_then(hci_index) {
+                if idx >= 0 && idx <= u16::MAX as libc::c_int {
+                    let _ = set_hci_car_audio_class(idx as u16);
+                }
+            }
+        }
         return true;
     }
     let Some(sock) = system_dbus_socket_path() else {
@@ -687,31 +1204,19 @@ pub fn ensure_bluez_adapter_powered_sync() -> bool {
             hci_dev_set_up(idx, true);
         }
     }
-    for prop in ["Powered", "Pairable"] {
-        let _ = Command::new("/usr/bin/dbus-send")
-            .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
-            .args([
-                "--system",
-                "--reply-timeout=2000",
-                "--dest=org.bluez",
-                "--type=method_call",
-                "--print-reply",
-                &adapter_path,
-                "org.freedesktop.DBus.Properties.Set",
-                "string:org.bluez.Adapter1",
-                &format!("string:{prop}"),
-                "variant:boolean:true",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    dbus_set_adapter_prop(sock, &adapter_path, "Powered", "variant:boolean:true");
+    dbus_set_adapter_prop(sock, &adapter_path, "PairableTimeout", "variant:uint32:0");
+    dbus_set_adapter_prop(sock, &adapter_path, "Pairable", "variant:boolean:true");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(250));
         let (_, now_powered) = check_bluez_adapter_powered_sync();
         if now_powered {
+            if let Some(idx) = adapter_path.rsplit('/').next().and_then(hci_index) {
+                if idx >= 0 && idx <= u16::MAX as libc::c_int {
+                    let _ = set_hci_car_audio_class(idx as u16);
+                }
+            }
             return true;
         }
     }
@@ -790,17 +1295,18 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
         .and_then(read_connman_wifi_credentials)
         .is_some_and(|(pw, _)| !pw.is_empty());
     let bluez_dbus_ready = check_bluez_dbus_sync();
-    let (_, bluez_adapter_powered) = if bluez_dbus_ready {
-        check_bluez_adapter_powered_sync()
+    let (_, bluez_adapter_powered, bluez_discoverable, adapter_class) = if bluez_dbus_ready {
+        check_bluez_adapter_state_sync()
     } else {
-        (false, false)
+        (false, false, false, None)
     };
     let native_bluez_supported = is_native_bluez_supported(&tesla_bt_type);
-    let native_bluez_active = (tesla_bt_type == "bluez" || tesla_bt_type.starts_with("bluez-"))
-        && !hci_adapters.is_empty();
-    let native_bluez_overridden = is_bt_type_bind_mounted();
+    let is_front_bluez = tesla_bt_type == "bluez" || tesla_bt_type.starts_with("bluez-");
+    NATIVE_FRONT_BLUEZ_CACHED.store(is_front_bluez, Ordering::Release);
+    let native_bluez_active = is_front_bluez && !hci_adapters.is_empty();
+    let native_bluez_overridden = has_native_bluez_bind_mounts();
     let switching = is_native_bt_switching();
-    let adapter_alias = if bluez_dbus_ready && !hci_adapters.is_empty() {
+    let adapter_alias = if bluez_dbus_ready {
         read_bluez_adapter_alias_sync()
     } else {
         None
@@ -859,11 +1365,13 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
         oem_btd_running,
         bluez_dbus_ready,
         bluez_adapter_powered,
+        bluez_discoverable,
         native_bluez_supported,
         native_bluez_active,
         native_bluez_overridden,
         switching,
         adapter_alias,
+        adapter_class,
         vhci_available,
         hci_adapters,
         usb_bt_dongles,
@@ -1052,8 +1560,8 @@ pub fn set_native_bluez_mode(enable: bool) -> Result<String, String> {
     if !enable {
         rollback_native_bluez_inner()?;
         std::thread::sleep(Duration::from_secs(2));
-        if is_bt_type_bind_mounted() {
-            return Err("卸载 /usr/bin/bt-type 内存挂载失败，重启车机即可完全还原".to_owned());
+        if has_native_bluez_bind_mounts() {
+            return Err("卸载原车蓝牙内存挂载失败，重启车机即可完全还原".to_owned());
         }
         return Ok("已恢复特斯拉原厂蓝牙栈（电话钥匙与原车配对库已还原）".to_owned());
     }
@@ -1735,24 +2243,933 @@ pub fn ensure_isolated_bluez(uart_tty: Option<&str>) -> Result<String, String> {
     }
 
     if check_bluez_dbus_sync() {
+        let _ = ensure_bluez_adapter_powered_sync();
         Ok(format!("隔离 BlueZ 已就绪 ({})", probe.hci_adapters.join(",")))
     } else {
         Err("BlueZ 启动超时，请检查 D-Bus 策略或串口蓝牙状态".to_owned())
     }
 }
 
-/// Pure-Rust `zbus` + raw Linux `AF_BLUETOOTH` implementation of `cars_platform::Bluetooth`.
+struct InboundIap2Link {
+    address: String,
+    link: Box<dyn RfcommLink>,
+    accepted_at: Instant,
+}
+
+struct PendingPairingState {
+    id: u64,
+    address: String,
+    name: String,
+    passkey: Option<u32>,
+    awaiting_confirm: bool,
+    expires_at: Instant,
+    responder: Option<tokio::sync::oneshot::Sender<bool>>,
+}
+
+struct BluezRegistrarHandle {
+    conn: zbus::Connection,
+    bluez_owner: String,
+    agent_registered: bool,
+}
+
+const DISCONNECT_HOLD_WINDOW: Duration = Duration::from_secs(45);
+const FRESH_PAIR_INBOUND_GRACE: Duration = Duration::from_millis(1_200);
+const DIAL_ATTEMPT_COOLDOWN: Duration = Duration::from_secs(6);
+const PAIRING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(25);
+const UI_WAITING_LEASE_WINDOW: Duration = Duration::from_secs(12);
+const INBOUND_IAP2_TTL: Duration = Duration::from_secs(15);
+
+fn clear_fd_nonblock(raw_fd: libc::c_int) {
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+        let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+    }
+}
+
+fn is_isolated_carplay_uuid_allowed(uuid: &str) -> bool {
+    uuid.eq_ignore_ascii_case(IAP2_UUID_STR)
+        || uuid.eq_ignore_ascii_case(IAP2_ACCESSORY_UUID_STR)
+        || uuid.eq_ignore_ascii_case(CARPLAY_VEHICLE_UUID_STR)
+        || uuid.eq_ignore_ascii_case(CARPLAY_IPHONE_UUID_STR)
+        || uuid.eq_ignore_ascii_case(PNP_INFO_UUID_STR)
+}
+
+pub(crate) struct BtSharedRuntime {
+    known_phones: Arc<KnownPhonesStore>,
+    inbound_iap2: Mutex<Option<InboundIap2Link>>,
+    wait_mu: Mutex<u64>,
+    wait_cv: Condvar,
+    fresh_paired_at: Mutex<HashMap<String, Instant>>,
+    manual_connect_target: Mutex<Option<(String, Instant)>>,
+    manual_disconnect_hold: Mutex<HashMap<String, Instant>>,
+    last_dial_attempt: Mutex<HashMap<String, Instant>>,
+    ui_waiting_until: Mutex<Option<Instant>>,
+    manual_discover_until: Mutex<Option<Instant>>,
+    next_pairing_id: AtomicU64,
+    pending_pairing: Mutex<Option<PendingPairingState>>,
+}
+
+impl BtSharedRuntime {
+    pub(crate) fn new(known_phones_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            known_phones: Arc::new(KnownPhonesStore::load(known_phones_path)),
+            inbound_iap2: Mutex::new(None),
+            wait_mu: Mutex::new(0),
+            wait_cv: Condvar::new(),
+            fresh_paired_at: Mutex::new(HashMap::new()),
+            manual_connect_target: Mutex::new(None),
+            manual_disconnect_hold: Mutex::new(HashMap::new()),
+            last_dial_attempt: Mutex::new(HashMap::new()),
+            ui_waiting_until: Mutex::new(None),
+            manual_discover_until: Mutex::new(None),
+            next_pairing_id: AtomicU64::new(1),
+            pending_pairing: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        let mut seq = self.wait_mu.lock();
+        *seq = seq.wrapping_add(1);
+        self.wait_cv.notify_all();
+    }
+
+    pub(crate) fn touch_ui_waiting_lease(&self) {
+        *self.ui_waiting_until.lock() = Some(Instant::now() + UI_WAITING_LEASE_WINDOW);
+    }
+
+    pub(crate) fn clear_pairing_windows(&self) {
+        *self.ui_waiting_until.lock() = None;
+        *self.manual_discover_until.lock() = None;
+        self.cancel_pending_pairing();
+    }
+
+    pub(crate) fn is_manual_discover_active(&self) -> bool {
+        let mut g = self.manual_discover_until.lock();
+        match *g {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                *g = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_ui_waiting_active(&self) -> bool {
+        let mut g = self.ui_waiting_until.lock();
+        match *g {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                *g = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_pairing_window_open(&self) -> bool {
+        self.is_ui_waiting_active() || self.is_manual_discover_active()
+    }
+
+    pub(crate) fn cancel_pending_pairing(&self) {
+        if let Some(mut old) = self.pending_pairing.lock().take() {
+            if let Some(tx) = old.responder.take() {
+                let _ = tx.send(false);
+            }
+        }
+    }
+
+    pub(crate) fn mark_disconnect_hold_at(&self, mac: &str, now: Instant) {
+        if let Ok(norm) = normalize_bt_mac(mac) {
+            self.manual_disconnect_hold.lock().insert(norm, now);
+        }
+    }
+
+    pub(crate) fn is_disconnect_held_at(&self, mac: &str, now: Instant) -> bool {
+        let Ok(norm) = normalize_bt_mac(mac) else {
+            return false;
+        };
+        let mut g = self.manual_disconnect_hold.lock();
+        match g.get(&norm).copied() {
+            Some(at) if now.saturating_duration_since(at) < DISCONNECT_HOLD_WINDOW => true,
+            Some(_) => {
+                g.remove(&norm);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn mark_fresh_paired_at(&self, mac: &str, now: Instant) {
+        if let Ok(norm) = normalize_bt_mac(mac) {
+            self.fresh_paired_at.lock().insert(norm, now);
+        }
+    }
+
+    pub(crate) fn is_fresh_pair_grace_active_at(&self, mac: &str, now: Instant) -> bool {
+        let Ok(norm) = normalize_bt_mac(mac) else {
+            return false;
+        };
+        let mut g = self.fresh_paired_at.lock();
+        match g.get(&norm).copied() {
+            Some(at) if now.saturating_duration_since(at) < FRESH_PAIR_INBOUND_GRACE => true,
+            Some(_) => {
+                g.remove(&norm);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn is_device_known_or_recently_confirmed(&self, device_path: &str) -> bool {
+        let Some(mac) = mac_from_bluez_dev_path(device_path) else {
+            return false;
+        };
+        if self.known_phones.contains(&mac) {
+            return true;
+        }
+        self.fresh_paired_at
+            .lock()
+            .get(&mac)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+    }
+
+    fn drop_inbound_for_device(&self, device_path: &str) {
+        if let Some(mac) = mac_from_bluez_dev_path(device_path) {
+            let mut slot = self.inbound_iap2.lock();
+            if slot.as_ref().is_some_and(|l| l.address.eq_ignore_ascii_case(&mac)) {
+                if let Some(old) = slot.take() {
+                    old.link.close();
+                }
+            }
+        }
+    }
+
+    async fn accept_inbound_rfcomm(
+        &self,
+        conn: &zbus::Connection,
+        device_path: &str,
+        fd: ZOwnedFd,
+        replace_existing: bool,
+    ) -> zbus::fdo::Result<()> {
+        // Defense-in-depth alongside RequireAuthentication=true: reject any peer that is
+        // not actively Paired (or is Blocked) in BlueZ before touching iAP2 or Wi-Fi config.
+        let dev = zbus::Proxy::new(conn, "org.bluez", device_path, "org.bluez.Device1")
+            .await
+            .map_err(|_| zbus::fdo::Error::AccessDenied("cannot verify Bluetooth peer".to_owned()))?;
+        let paired = dev.get_property::<bool>("Paired").await.unwrap_or(false);
+        let blocked = dev.get_property::<bool>("Blocked").await.unwrap_or(false);
+        if !paired || blocked {
+            tracing::warn!("[bt_tesla] Rejecting unpaired or blocked inbound RFCOMM peer");
+            return Err(zbus::fdo::Error::AccessDenied(
+                "unpaired or blocked Bluetooth peer rejected".to_owned(),
+            ));
+        }
+
+        let owned = fd
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| zbus::fdo::Error::Failed(format!("clone rfcomm fd failed: {e}")))?;
+        clear_fd_nonblock(owned.as_raw_fd());
+        let mac = mac_from_bluez_dev_path(device_path).unwrap_or_else(|| device_path.to_owned());
+        let alias = dev
+            .get_property::<String>("Alias")
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if let Ok(norm) = normalize_bt_mac(&mac) {
+            let name = alias
+                .or_else(|| self.known_phones.name_for(&norm))
+                .unwrap_or_else(|| norm.clone());
+            self.known_phones.upsert(&norm, &name, true);
+            self.manual_disconnect_hold.lock().remove(&norm);
+            self.fresh_paired_at.lock().remove(&norm);
+            self.last_dial_attempt.lock().remove(&norm);
+        }
+        let link: Box<dyn RfcommLink> = Box::new(FdRfcommLink {
+            fd: Mutex::new(Some(Arc::new(owned))),
+            closed: AtomicBool::new(false),
+        });
+        let mut slot = self.inbound_iap2.lock();
+        if !replace_existing && slot.is_some() {
+            link.close();
+            return Ok(());
+        }
+        if let Some(old) = slot.replace(InboundIap2Link {
+            address: mac,
+            link,
+            accepted_at: Instant::now(),
+        }) {
+            old.link.close();
+        }
+        drop(slot);
+        self.notify_waiters();
+        Ok(())
+    }
+
+    async fn await_driver_pairing_confirmation(
+        &self,
+        device_path: &str,
+        passkey: Option<u32>,
+        conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        if !self.is_pairing_window_open() {
+            tracing::warn!("[bt_tesla] Rejecting unsolicited pairing request outside active pairing window");
+            return Err(zbus::fdo::Error::AccessDenied(
+                "CarPlay pairing window is closed".to_owned(),
+            ));
+        }
+        let mac = mac_from_bluez_dev_path(device_path).unwrap_or_else(|| device_path.to_owned());
+        let alias = if let Ok(dev) = zbus::Proxy::new(conn, "org.bluez", device_path, "org.bluez.Device1").await {
+            dev.get_property::<String>("Alias")
+                .await
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let name = alias
+            .or_else(|| self.known_phones.name_for(&mac))
+            .unwrap_or_else(|| mac.clone());
+
+        let id = self.next_pairing_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        let now = Instant::now();
+        {
+            let mut slot = self.pending_pairing.lock();
+            if let Some(mut prev) = slot.take() {
+                if let Some(prev_tx) = prev.responder.take() {
+                    let _ = prev_tx.send(false);
+                }
+            }
+            *slot = Some(PendingPairingState {
+                id,
+                address: mac.clone(),
+                name: name.clone(),
+                passkey,
+                awaiting_confirm: true,
+                expires_at: now + PAIRING_CONFIRM_TIMEOUT,
+                responder: Some(tx),
+            });
+        }
+        self.notify_waiters();
+
+        let accepted = matches!(
+            tokio::time::timeout(PAIRING_CONFIRM_TIMEOUT, rx).await,
+            Ok(Ok(true))
+        );
+
+        {
+            let mut slot = self.pending_pairing.lock();
+            if slot.as_ref().is_some_and(|p| p.id == id) {
+                *slot = None;
+            }
+        }
+
+        if !accepted {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "pairing rejected or timed out".to_owned(),
+            ));
+        }
+
+        let confirm_now = Instant::now();
+        if let Ok(norm) = normalize_bt_mac(&mac) {
+            self.fresh_paired_at.lock().insert(norm.clone(), confirm_now);
+            self.manual_disconnect_hold.lock().remove(&norm);
+            self.last_dial_attempt.lock().remove(&norm);
+            self.known_phones.upsert(&norm, &name, false);
+        }
+        if let Ok(dev) = zbus::Proxy::new(conn, "org.bluez", device_path, "org.bluez.Device1").await {
+            let _ = dev.set_property("Trusted", true).await;
+        }
+        self.notify_waiters();
+        Ok(())
+    }
+}
+
+struct Iap2AccessoryProfile {
+    shared: Arc<BtSharedRuntime>,
+    conn: zbus::Connection,
+}
+
+#[interface(name = "org.bluez.Profile1")]
+impl Iap2AccessoryProfile {
+    fn release(&self) {
+        if let Some(old) = self.shared.inbound_iap2.lock().take() {
+            old.link.close();
+        }
+    }
+
+    async fn new_connection(
+        &self,
+        device: ObjectPath<'_>,
+        fd: ZOwnedFd,
+        _fd_properties: HashMap<String, OwnedValue>,
+    ) -> zbus::fdo::Result<()> {
+        tracing::info!("[bt_tesla] Profile1(iAP2 Accessory) NewConnection received");
+        self.shared
+            .accept_inbound_rfcomm(&self.conn, device.as_str(), fd, true)
+            .await
+    }
+
+    fn request_disconnection(&self, device: ObjectPath<'_>) -> zbus::fdo::Result<()> {
+        self.shared.drop_inbound_for_device(device.as_str());
+        Ok(())
+    }
+}
+
+struct CarPlayVehicleProfile {
+    shared: Arc<BtSharedRuntime>,
+    conn: zbus::Connection,
+}
+
+#[interface(name = "org.bluez.Profile1")]
+impl CarPlayVehicleProfile {
+    fn release(&self) {}
+
+    async fn new_connection(
+        &self,
+        device: ObjectPath<'_>,
+        fd: ZOwnedFd,
+        _fd_properties: HashMap<String, OwnedValue>,
+    ) -> zbus::fdo::Result<()> {
+        tracing::info!("[bt_tesla] Profile1(CarPlay Vehicle) NewConnection received");
+        self.shared
+            .accept_inbound_rfcomm(&self.conn, device.as_str(), fd, false)
+            .await
+    }
+
+    fn request_disconnection(&self, device: ObjectPath<'_>) -> zbus::fdo::Result<()> {
+        self.shared.drop_inbound_for_device(device.as_str());
+        Ok(())
+    }
+}
+
+struct CarPlayPairingAgent {
+    shared: Arc<BtSharedRuntime>,
+    conn: zbus::Connection,
+}
+
+#[interface(name = "org.bluez.Agent1")]
+impl CarPlayPairingAgent {
+    fn release(&self) {
+        self.shared.cancel_pending_pairing();
+    }
+
+    fn request_pin_code(&self, _device: ObjectPath<'_>) -> zbus::fdo::Result<String> {
+        Err(zbus::fdo::Error::AccessDenied(
+            "legacy PIN pairing disabled".to_owned(),
+        ))
+    }
+
+    fn display_pin_code(&self, _device: ObjectPath<'_>, _pincode: &str) -> zbus::fdo::Result<()> {
+        Err(zbus::fdo::Error::AccessDenied(
+            "legacy PIN pairing disabled".to_owned(),
+        ))
+    }
+
+    fn request_passkey(&self, _device: ObjectPath<'_>) -> zbus::fdo::Result<u32> {
+        Err(zbus::fdo::Error::AccessDenied(
+            "passkey entry disabled".to_owned(),
+        ))
+    }
+
+    fn display_passkey(&self, device: ObjectPath<'_>, passkey: u32, _entered: u16) -> zbus::fdo::Result<()> {
+        if !self.shared.is_pairing_window_open() {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "CarPlay pairing window is closed".to_owned(),
+            ));
+        }
+        let mac = mac_from_bluez_dev_path(device.as_str()).unwrap_or_else(|| device.as_str().to_owned());
+        let name = self
+            .shared
+            .known_phones
+            .name_for(&mac)
+            .unwrap_or_else(|| mac.clone());
+        let id = self.shared.next_pairing_id.fetch_add(1, Ordering::Relaxed);
+        *self.shared.pending_pairing.lock() = Some(PendingPairingState {
+            id,
+            address: mac,
+            name,
+            passkey: Some(passkey),
+            awaiting_confirm: false,
+            expires_at: Instant::now() + PAIRING_CONFIRM_TIMEOUT,
+            responder: None,
+        });
+        Ok(())
+    }
+
+    async fn request_confirmation(&self, device: ObjectPath<'_>, passkey: u32) -> zbus::fdo::Result<()> {
+        tracing::info!("[bt_tesla] Agent1 RequestConfirmation awaiting touchscreen confirmation");
+        self.shared
+            .await_driver_pairing_confirmation(device.as_str(), Some(passkey), &self.conn)
+            .await
+    }
+
+    async fn request_authorization(&self, device: ObjectPath<'_>) -> zbus::fdo::Result<()> {
+        tracing::info!("[bt_tesla] Agent1 RequestAuthorization awaiting touchscreen confirmation");
+        self.shared
+            .await_driver_pairing_confirmation(device.as_str(), None, &self.conn)
+            .await
+    }
+
+    fn authorize_service(&self, device: ObjectPath<'_>, uuid: &str) -> zbus::fdo::Result<()> {
+        if is_isolated_carplay_uuid_allowed(uuid) {
+            self.shared.notify_waiters();
+            return Ok(());
+        }
+        if NATIVE_FRONT_BLUEZ_CACHED.load(Ordering::Acquire)
+            && self.shared.is_device_known_or_recently_confirmed(device.as_str())
+        {
+            self.shared.notify_waiters();
+            return Ok(());
+        }
+        tracing::warn!("[bt_tesla] Rejecting unauthorized Bluetooth service {uuid}");
+        Err(zbus::fdo::Error::AccessDenied(
+            "service not authorized".to_owned(),
+        ))
+    }
+
+    fn cancel(&self) {
+        self.shared.cancel_pending_pairing();
+    }
+}
+
+async fn get_bluez_bus_owner(conn: &zbus::Connection) -> Option<String> {
+    let dbus = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .await
+    .ok()?;
+    dbus.call::<_, _, String>("GetNameOwner", &("org.bluez",)).await.ok()
+}
+
+async fn register_profile_with_fallback(
+    pm: &zbus::Proxy<'_>,
+    path: &str,
+    uuid: &str,
+    name: &str,
+    preferred_channel: u16,
+    auto_connect: bool,
+) -> Result<(), String> {
+    let obj_path = ObjectPath::try_from(path).map_err(|e| format!("invalid profile path {path}: {e}"))?;
+    let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+    opts.insert("Name", Value::from(name));
+    opts.insert("Role", Value::from("server"));
+    opts.insert("Channel", Value::from(preferred_channel));
+    opts.insert("RequireAuthentication", Value::from(true));
+    opts.insert("RequireAuthorization", Value::from(false));
+    opts.insert("AutoConnect", Value::from(auto_connect));
+
+    match pm
+        .call::<_, _, ()>("RegisterProfile", &(obj_path.clone(), uuid, opts))
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            let msg = first_err.to_string();
+            if msg.contains("AlreadyExists") {
+                return Ok(());
+            }
+            let mut fallback: HashMap<&str, Value<'_>> = HashMap::new();
+            fallback.insert("Name", Value::from(name));
+            fallback.insert("Role", Value::from("server"));
+            fallback.insert("RequireAuthentication", Value::from(true));
+            fallback.insert("RequireAuthorization", Value::from(false));
+            fallback.insert("AutoConnect", Value::from(auto_connect));
+            pm.call::<_, _, ()>("RegisterProfile", &(obj_path, uuid, fallback))
+                .await
+                .or_else(|e2| {
+                    if e2.to_string().contains("AlreadyExists") {
+                        Ok(())
+                    } else {
+                        Err(format!("RegisterProfile({name}) 失败: {first_err}; fallback: {e2}"))
+                    }
+                })
+        }
+    }
+}
+
+/// Pure-Rust `zbus` + raw Linux `AF_BLUETOOTH` implementation of `cars_platform::Bluetooth`,
+/// plus BlueZ `ProfileManager1` CarPlay/iAP2 SDP advertiser & interactive `AgentManager1` SSP pairing.
 pub struct TeslaBluezBluetooth {
     rt: tokio::runtime::Handle,
-    manual_connect_target: Mutex<Option<(String, Instant)>>,
+    shared: Arc<BtSharedRuntime>,
+    registrar_op_lock: Mutex<()>,
+    registrar: Mutex<Option<BluezRegistrarHandle>>,
 }
 
 impl TeslaBluezBluetooth {
-    pub fn new(rt: tokio::runtime::Handle) -> Arc<Self> {
+    pub fn new(rt: tokio::runtime::Handle, known_phones_path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             rt,
-            manual_connect_target: Mutex::new(None),
+            shared: BtSharedRuntime::new(known_phones_path),
+            registrar_op_lock: Mutex::new(()),
+            registrar: Mutex::new(None),
         })
+    }
+
+    pub fn notify_waiters(&self) {
+        self.shared.notify_waiters();
+    }
+
+    pub fn touch_ui_waiting_lease(&self) {
+        self.shared.touch_ui_waiting_lease();
+    }
+
+    pub fn clear_pairing_windows(&self) {
+        self.shared.clear_pairing_windows();
+    }
+
+    pub fn is_pairing_window_open(&self) -> bool {
+        self.shared.is_pairing_window_open()
+    }
+
+    pub fn active_manual_target(&self) -> Option<String> {
+        let mut g = self.shared.manual_connect_target.lock();
+        if let Some((ref mac, at)) = *g {
+            if at.elapsed() <= Duration::from_secs(30) {
+                return Some(mac.clone());
+            }
+            *g = None;
+        }
+        None
+    }
+
+    pub fn take_inbound_iap2_link(&self) -> Option<(String, Box<dyn RfcommLink>)> {
+        let item = self.shared.inbound_iap2.lock().take()?;
+        if item.accepted_at.elapsed() > INBOUND_IAP2_TTL {
+            item.link.close();
+            return None;
+        }
+        Some((item.address, item.link))
+    }
+
+    pub fn wait_for_activity(&self, timeout: Duration, should_abort: &dyn Fn() -> bool) {
+        let deadline = Instant::now() + timeout;
+        let mut seq = self.shared.wait_mu.lock();
+        let start_seq = *seq;
+        while *seq == start_seq {
+            if should_abort() || self.shared.inbound_iap2.lock().is_some() {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let step = (deadline - now).min(Duration::from_millis(250));
+            let _ = self.shared.wait_cv.wait_for(&mut seq, step);
+        }
+    }
+
+    pub fn is_fresh_pair_grace_active(&self, mac: &str) -> bool {
+        self.shared.is_fresh_pair_grace_active_at(mac, Instant::now())
+    }
+
+    pub fn is_disconnect_held(&self, mac: &str) -> bool {
+        self.shared.is_disconnect_held_at(mac, Instant::now())
+    }
+
+    pub fn should_skip_dial_cooldown(&self, mac: &str) -> bool {
+        let Ok(norm) = normalize_bt_mac(mac) else {
+            return false;
+        };
+        let is_manual = {
+            let g = self.shared.manual_connect_target.lock();
+            g.as_ref()
+                .is_some_and(|(m, at)| at.elapsed() <= Duration::from_secs(30) && m.eq_ignore_ascii_case(&norm))
+        };
+        if is_manual {
+            return false;
+        }
+        let g = self.shared.last_dial_attempt.lock();
+        g.get(&norm)
+            .is_some_and(|at| at.elapsed() < DIAL_ATTEMPT_COOLDOWN)
+    }
+
+    pub fn mark_dial_attempt(&self, mac: &str) {
+        if let Ok(norm) = normalize_bt_mac(mac) {
+            self.shared.last_dial_attempt.lock().insert(norm, Instant::now());
+        }
+    }
+
+    pub fn clear_dial_cooldown(&self, mac: &str) {
+        if let Ok(norm) = normalize_bt_mac(mac) {
+            self.shared.last_dial_attempt.lock().remove(&norm);
+        }
+    }
+
+    pub fn record_connected_phone(&self, mac: &str, name: Option<&str>) {
+        if let Ok(norm) = normalize_bt_mac(mac) {
+            let fallback = self
+                .shared
+                .known_phones
+                .name_for(&norm)
+                .unwrap_or_else(|| norm.clone());
+            let final_name = name.filter(|s| !s.trim().is_empty()).unwrap_or(&fallback);
+            self.shared.known_phones.upsert(&norm, final_name, true);
+        }
+    }
+
+    pub fn current_pairing_prompt(&self) -> Option<BtPairingPromptInfo> {
+        let mut g = self.shared.pending_pairing.lock();
+        let now = Instant::now();
+        match g.as_ref() {
+            Some(p) if p.expires_at > now => Some(BtPairingPromptInfo {
+                id: p.id,
+                address: p.address.clone(),
+                name: p.name.clone(),
+                passkey: p.passkey,
+                awaiting_confirm: p.awaiting_confirm,
+                remaining_secs: p.expires_at.saturating_duration_since(now).as_secs().max(1),
+            }),
+            Some(_) => {
+                if let Some(mut expired) = g.take() {
+                    if let Some(tx) = expired.responder.take() {
+                        let _ = tx.send(false);
+                    }
+                }
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub fn confirm_pending_pairing(&self, expected_id: Option<u64>, accept: bool) -> Result<String, String> {
+        let mut g = self.shared.pending_pairing.lock();
+        if let Some(eid) = expected_id {
+            match g.as_ref() {
+                Some(p) if p.id == eid => {}
+                Some(_) => {
+                    return Err("蓝牙配对请求已变更或已过期，请重新核对配对码".to_owned());
+                }
+                None => {
+                    return Err("当前没有待确认的蓝牙配对请求".to_owned());
+                }
+            }
+        }
+        let Some(mut pending) = g.take() else {
+            return Err("当前没有待确认的蓝牙配对请求".to_owned());
+        };
+        let label = pending.name.clone();
+        if let Some(tx) = pending.responder.take() {
+            let _ = tx.send(accept);
+        }
+        Ok(if accept {
+            format!("已确认与「{label}」配对")
+        } else {
+            format!("已拒绝「{label}」的配对请求")
+        })
+    }
+
+    pub fn is_manual_discover_active(&self) -> bool {
+        self.shared.is_manual_discover_active()
+    }
+
+    pub fn start_discoverable_window_sync(&self, duration: Duration) -> Result<(), String> {
+        *self.shared.manual_discover_until.lock() = Some(Instant::now() + duration);
+        self.sync_registrar_sync(true, true)?;
+        if !set_bluez_discoverable_sync(true) {
+            return Err("无法开启蓝牙可发现模式，请确认无线蓝牙已启动".to_owned());
+        }
+        self.notify_waiters();
+        Ok(())
+    }
+
+    /// Synchronizes CarPlay/iAP2 `Profile1` (`RequireAuthentication=true`) and interactive
+    /// `Agent1` (`DisplayYesNo`) on `org.bluez`, reusing the live `zbus::Connection` instead
+    /// of re-opening a D-Bus socket on every 2s tick, and dynamically registering/unregistering
+    /// `Agent1` so Tesla's OEM `/BluetoothAgent` owns default agent whenever the pairing window is closed.
+    pub fn sync_registrar_sync(&self, want_agent: bool, reassert_default_agent: bool) -> Result<(), String> {
+        let _op = self.registrar_op_lock.lock();
+        let existing = {
+            let g = self.registrar.lock();
+            g.as_ref()
+                .map(|h| (h.conn.clone(), h.bluez_owner.clone(), h.agent_registered))
+        };
+        let shared = self.shared.clone();
+        let result = self.rt.block_on(async move {
+            if let Some((conn_live, old_owner, mut agent_reg)) = existing {
+                if let Some(cur_owner) = get_bluez_bus_owner(&conn_live).await {
+                    if cur_owner == old_owner {
+                        if want_agent && !agent_reg {
+                            if let Ok(am) =
+                                zbus::Proxy::new(&conn_live, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await
+                            {
+                                if let Ok(agent_path) = ObjectPath::try_from(AGENT_PATH) {
+                                    let reg = am
+                                        .call::<_, _, ()>("RegisterAgent", &(agent_path.clone(), "DisplayYesNo"))
+                                        .await;
+                                    if reg.is_ok()
+                                        || reg
+                                            .as_ref()
+                                            .is_err_and(|e| e.to_string().contains("AlreadyExists"))
+                                    {
+                                        let _ = am
+                                            .call::<_, _, ()>("RequestDefaultAgent", &(agent_path,))
+                                            .await;
+                                        agent_reg = true;
+                                    }
+                                }
+                            }
+                        } else if want_agent && agent_reg && reassert_default_agent {
+                            if let Ok(am) =
+                                zbus::Proxy::new(&conn_live, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await
+                            {
+                                if let Ok(agent_path) = ObjectPath::try_from(AGENT_PATH) {
+                                    let _ = am
+                                        .call::<_, _, ()>("RequestDefaultAgent", &(agent_path,))
+                                        .await;
+                                }
+                            }
+                        } else if !want_agent && agent_reg {
+                            shared.cancel_pending_pairing();
+                            if let Ok(am) =
+                                zbus::Proxy::new(&conn_live, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await
+                            {
+                                if let Ok(agent_path) = ObjectPath::try_from(AGENT_PATH) {
+                                    let _ = am.call::<_, _, ()>("UnregisterAgent", &(agent_path,)).await;
+                                }
+                            }
+                            agent_reg = false;
+                        }
+                        return Ok(EitherRegistrar::UpdateAgent(agent_reg));
+                    }
+                }
+            }
+
+            // Fresh connection needed (initial start, dropped D-Bus socket, or restarted bluetoothd)
+            let conn = open_system_dbus().await?;
+            let Some(current_owner) = get_bluez_bus_owner(&conn).await else {
+                return Err("org.bluez D-Bus 服务未在线".to_owned());
+            };
+            conn.object_server()
+                .at(
+                    PROFILE_IAP2_PATH,
+                    Iap2AccessoryProfile {
+                        shared: shared.clone(),
+                        conn: conn.clone(),
+                    },
+                )
+                .await
+                .map_err(|e| format!("发布 iAP2 Profile1 失败: {e}"))?;
+            conn.object_server()
+                .at(
+                    PROFILE_CARPLAY_PATH,
+                    CarPlayVehicleProfile {
+                        shared: shared.clone(),
+                        conn: conn.clone(),
+                    },
+                )
+                .await
+                .map_err(|e| format!("发布 CarPlay Profile1 失败: {e}"))?;
+            conn.object_server()
+                .at(
+                    AGENT_PATH,
+                    CarPlayPairingAgent {
+                        shared,
+                        conn: conn.clone(),
+                    },
+                )
+                .await
+                .map_err(|e| format!("发布 Agent1 失败: {e}"))?;
+
+            let pm = zbus::Proxy::new(&conn, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1")
+                .await
+                .map_err(|e| format!("连接 ProfileManager1 失败: {e}"))?;
+            register_profile_with_fallback(
+                &pm,
+                PROFILE_IAP2_PATH,
+                IAP2_ACCESSORY_UUID_STR,
+                "iAP2 Accessory",
+                15,
+                true,
+            )
+            .await?;
+            register_profile_with_fallback(
+                &pm,
+                PROFILE_CARPLAY_PATH,
+                CARPLAY_VEHICLE_UUID_STR,
+                "Wireless CarPlay",
+                16,
+                false,
+            )
+            .await?;
+
+            let mut agent_registered = false;
+            if want_agent {
+                if let Ok(am) = zbus::Proxy::new(&conn, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await {
+                    if let Ok(agent_path) = ObjectPath::try_from(AGENT_PATH) {
+                        let reg = am
+                            .call::<_, _, ()>("RegisterAgent", &(agent_path.clone(), "DisplayYesNo"))
+                            .await;
+                        if reg.is_ok()
+                            || reg
+                                .as_ref()
+                                .is_err_and(|e| e.to_string().contains("AlreadyExists"))
+                        {
+                            let _ = am
+                                .call::<_, _, ()>("RequestDefaultAgent", &(agent_path,))
+                                .await;
+                            agent_registered = true;
+                        }
+                    }
+                }
+            }
+
+            Ok(EitherRegistrar::NewHandle(BluezRegistrarHandle {
+                conn,
+                bluez_owner: current_owner,
+                agent_registered,
+            }))
+        })?;
+
+        match result {
+            EitherRegistrar::UpdateAgent(agent_reg) => {
+                if let Some(h) = self.registrar.lock().as_mut() {
+                    h.agent_registered = agent_reg;
+                }
+            }
+            EitherRegistrar::NewHandle(handle) => {
+                let old = self.registrar.lock().replace(handle);
+                drop(old);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shutdown_registrar_sync(&self) {
+        let _op = self.registrar_op_lock.lock();
+        self.shared.clear_pairing_windows();
+        if let Some(old_link) = self.shared.inbound_iap2.lock().take() {
+            old_link.link.close();
+        }
+        let Some(handle) = self.registrar.lock().take() else {
+            return;
+        };
+        let _ = self.rt.block_on(async move {
+            if let Ok(pm) = zbus::Proxy::new(&handle.conn, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1").await
+            {
+                if let Ok(p) = ObjectPath::try_from(PROFILE_IAP2_PATH) {
+                    let _ = pm.call::<_, _, ()>("UnregisterProfile", &(p,)).await;
+                }
+                if let Ok(p) = ObjectPath::try_from(PROFILE_CARPLAY_PATH) {
+                    let _ = pm.call::<_, _, ()>("UnregisterProfile", &(p,)).await;
+                }
+            }
+            if handle.agent_registered {
+                if let Ok(am) = zbus::Proxy::new(&handle.conn, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await
+                {
+                    if let Ok(p) = ObjectPath::try_from(AGENT_PATH) {
+                        let _ = am.call::<_, _, ()>("UnregisterAgent", &(p,)).await;
+                    }
+                }
+            }
+            drop(handle);
+        });
     }
 
     pub async fn list_devices(&self) -> Result<Vec<BtDeviceInfo>, String> {
@@ -1766,7 +3183,7 @@ impl TeslaBluezBluetooth {
         .await
         .map_err(|e| format!("BlueZ ObjectManager 不可用: {e}"))?;
 
-        let objs: HashMap<zbus::zvariant::OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> = proxy
+        let objs: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> = proxy
             .call("GetManagedObjects", &())
             .await
             .map_err(|e| format!("查询 BlueZ 设备失败: {e}"))?;
@@ -1823,6 +3240,232 @@ impl TeslaBluezBluetooth {
         Ok(out)
     }
 
+    pub async fn list_managed_phones(
+        &self,
+        preferred_mac: &str,
+        streaming_mac: Option<&str>,
+        bluez_ready: bool,
+    ) -> Vec<ManagedPhoneInfo> {
+        let mut by_mac: HashMap<String, ManagedPhoneInfo> = HashMap::new();
+        let pref_norm = normalize_bt_mac(preferred_mac).ok();
+        let stream_norm = streaming_mac.and_then(|m| normalize_bt_mac(m).ok());
+
+        if bluez_ready {
+            if let Ok(conn) = open_system_dbus().await {
+                if let Ok(proxy) = zbus::Proxy::new(
+                    &conn,
+                    "org.bluez",
+                    "/",
+                    "org.freedesktop.DBus.ObjectManager",
+                )
+                .await
+                {
+                    if let Ok(objs) = proxy
+                        .call::<_, _, HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>>(
+                            "GetManagedObjects",
+                            &(),
+                        )
+                        .await
+                    {
+                        let front_prefix = if tokio::task::spawn_blocking(is_native_front_bluez)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            tokio::task::spawn_blocking(front_adapter)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|a| format!("{a}/"))
+                        } else {
+                            None
+                        };
+                        for (path, ifaces) in objs {
+                            if let Some(ref pref) = front_prefix {
+                                if !path.as_str().starts_with(pref) {
+                                    continue;
+                                }
+                            }
+                            let Some(props) = ifaces.get("org.bluez.Device1") else {
+                                continue;
+                            };
+                            if !prop_bool(props, "Paired").unwrap_or(false)
+                                || prop_bool(props, "Blocked").unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            let Some(raw_addr) = prop_str(props, "Address") else {
+                                continue;
+                            };
+                            let Ok(mac) = normalize_bt_mac(&raw_addr) else {
+                                continue;
+                            };
+                            let name = prop_str(props, "Alias")
+                                .or_else(|| prop_str(props, "Name"))
+                                .unwrap_or_else(|| mac.clone());
+                            let connected = prop_bool(props, "Connected").unwrap_or(false);
+                            let trusted = prop_bool(props, "Trusted").unwrap_or(false);
+                            let iap2 = has_iap2_uuid(props) || is_apple_modalias(props);
+                            let rssi = props.get("RSSI").and_then(|v| i16::try_from(v).ok());
+                            self.shared.known_phones.upsert(&mac, &name, iap2);
+                            by_mac.insert(
+                                mac.clone(),
+                                ManagedPhoneInfo {
+                                    preferred: pref_norm.as_deref() == Some(mac.as_str()),
+                                    streaming: stream_norm.as_deref() == Some(mac.as_str()),
+                                    address: mac,
+                                    name,
+                                    paired: true,
+                                    connected,
+                                    trusted,
+                                    iap2,
+                                    offline_saved: false,
+                                    rssi,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for saved in self.shared.known_phones.list() {
+            let mac = saved.address;
+            by_mac.entry(mac.clone()).or_insert_with(|| ManagedPhoneInfo {
+                preferred: pref_norm.as_deref() == Some(mac.as_str()),
+                streaming: stream_norm.as_deref() == Some(mac.as_str()),
+                address: mac,
+                name: saved.name,
+                paired: true,
+                connected: false,
+                trusted: false,
+                iap2: saved.iap2,
+                offline_saved: true,
+                rssi: None,
+            });
+        }
+
+        let mut list: Vec<ManagedPhoneInfo> = by_mac.into_values().collect();
+        list.sort_by(|a, b| {
+            b.streaming
+                .cmp(&a.streaming)
+                .then(b.connected.cmp(&a.connected))
+                .then(b.preferred.cmp(&a.preferred))
+                .then(b.iap2.cmp(&a.iap2))
+                .then(a.offline_saved.cmp(&b.offline_saved))
+                .then(a.name.cmp(&b.name))
+        });
+        list
+    }
+
+    pub async fn connect_phone(&self, raw_address: &str) -> Result<String, String> {
+        let mac = normalize_bt_mac(raw_address)?;
+        self.shared.manual_disconnect_hold.lock().remove(&mac);
+        self.shared.last_dial_attempt.lock().remove(&mac);
+        *self.shared.manual_connect_target.lock() = Some((mac.clone(), Instant::now()));
+
+        let conn = open_system_dbus().await?;
+        let adapter_path = first_adapter_path(&conn).await?;
+        let dev_path = format!("{adapter_path}/dev_{}", mac.replace(':', "_"));
+        let dev = zbus::Proxy::new(&conn, "org.bluez", dev_path.as_str(), "org.bluez.Device1")
+            .await
+            .map_err(|e| format!("蓝牙列表中未找到 {mac}: {e}"))?;
+        let alias = dev
+            .get_property::<String>("Alias")
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| mac.clone());
+        let _ = dev.set_property("Trusted", true).await;
+        let connected = dev.get_property::<bool>("Connected").await.unwrap_or(false);
+        if !connected {
+            dev.call::<_, _, ()>("Connect", &())
+                .await
+                .map_err(|e| format!("连接手机 {alias} 失败（请确认手机蓝牙已开且在车内）: {e}"))?;
+        }
+        self.shared.known_phones.upsert(&mac, &alias, true);
+        self.notify_waiters();
+        Ok(mac)
+    }
+
+    pub async fn disconnect_phone(&self, raw_address: &str) -> Result<String, String> {
+        let mac = normalize_bt_mac(raw_address)?;
+        self.shared.mark_disconnect_hold_at(&mac, Instant::now());
+        {
+            let mut tgt = self.shared.manual_connect_target.lock();
+            if tgt.as_ref().is_some_and(|(m, _)| m.eq_ignore_ascii_case(&mac)) {
+                *tgt = None;
+            }
+        }
+        {
+            let mut slot = self.shared.inbound_iap2.lock();
+            if slot.as_ref().is_some_and(|l| l.address.eq_ignore_ascii_case(&mac)) {
+                if let Some(old) = slot.take() {
+                    old.link.close();
+                }
+            }
+        }
+        if let Ok(conn) = open_system_dbus().await {
+            if let Ok(adapter_path) = first_adapter_path(&conn).await {
+                let dev_path = format!("{adapter_path}/dev_{}", mac.replace(':', "_"));
+                if let Ok(dev) = zbus::Proxy::new(&conn, "org.bluez", dev_path.as_str(), "org.bluez.Device1").await {
+                    let _ = dev.call::<_, _, ()>("Disconnect", &()).await;
+                }
+            }
+        }
+        Ok(mac)
+    }
+
+    pub async fn forget_phone(&self, raw_address: &str) -> Result<String, String> {
+        let mac = normalize_bt_mac(raw_address)?;
+        self.shared.known_phones.remove(&mac);
+        self.shared.manual_disconnect_hold.lock().remove(&mac);
+        self.shared.fresh_paired_at.lock().remove(&mac);
+        self.shared.last_dial_attempt.lock().remove(&mac);
+        {
+            let mut tgt = self.shared.manual_connect_target.lock();
+            if tgt.as_ref().is_some_and(|(m, _)| m.eq_ignore_ascii_case(&mac)) {
+                *tgt = None;
+            }
+        }
+        {
+            let mut slot = self.shared.inbound_iap2.lock();
+            if slot.as_ref().is_some_and(|l| l.address.eq_ignore_ascii_case(&mac)) {
+                if let Some(old) = slot.take() {
+                    old.link.close();
+                }
+            }
+        }
+        if let Ok(conn) = open_system_dbus().await {
+            if let Ok(adapter_path) = first_adapter_path(&conn).await {
+                let dev_path = format!("{adapter_path}/dev_{}", mac.replace(':', "_"));
+                if let Ok(dev) = zbus::Proxy::new(&conn, "org.bluez", dev_path.as_str(), "org.bluez.Device1").await {
+                    let _ = dev.call::<_, _, ()>("Disconnect", &()).await;
+                }
+                if let Ok(adapter) =
+                    zbus::Proxy::new(&conn, "org.bluez", adapter_path.as_str(), "org.bluez.Adapter1").await
+                {
+                    if let Ok(obj_path) = ObjectPath::try_from(dev_path.as_str()) {
+                        let _ = adapter.call::<_, _, ()>("RemoveDevice", &(obj_path,)).await;
+                    }
+                }
+            }
+        }
+        // Also purge on-disk BlueZ device directory (safe: `mac` is strictly validated XX:XX:XX:XX:XX:XX)
+        let mac_disk = mac.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(adapters) = fs::read_dir("/var/lib/bluetooth") {
+                for ad in adapters.flatten() {
+                    let candidate = ad.path().join(&mac_disk);
+                    if candidate.is_dir() && !candidate.is_symlink() {
+                        let _ = fs::remove_dir_all(&candidate);
+                    }
+                }
+            }
+        })
+        .await;
+        Ok(mac)
+    }
+
     pub async fn trigger_scan(&self, duration_secs: u64) -> Result<(), String> {
         let conn = open_system_dbus().await?;
         let adapter_path = first_adapter_path(&conn).await?;
@@ -1849,12 +3492,13 @@ impl TeslaBluezBluetooth {
     }
 
     pub async fn pair_device(&self, address: &str) -> Result<(), String> {
+        let mac = normalize_bt_mac(address)?;
         let conn = open_system_dbus().await?;
         let adapter_path = first_adapter_path(&conn).await?;
-        let dev_path = format!("{}/dev_{}", adapter_path, address.replace(':', "_"));
+        let dev_path = format!("{}/dev_{}", adapter_path, mac.replace(':', "_"));
         let dev = zbus::Proxy::new(&conn, "org.bluez", dev_path.as_str(), "org.bluez.Device1")
             .await
-            .map_err(|e| format!("找不到设备 {address}: {e}"))?;
+            .map_err(|e| format!("找不到设备 {mac}: {e}"))?;
         let _ = dev.set_property("Trusted", true).await;
         let already_paired = dev.get_property::<bool>("Paired").await.unwrap_or(false);
         if !already_paired {
@@ -1863,11 +3507,21 @@ impl TeslaBluezBluetooth {
                 .await
                 .map_err(|e| format!("蓝牙配对失败: {e}"))?;
         }
-        *self.manual_connect_target.lock() = Some((address.to_owned(), Instant::now()));
+        self.shared.manual_disconnect_hold.lock().remove(&mac);
+        self.shared.last_dial_attempt.lock().remove(&mac);
+        *self.shared.manual_connect_target.lock() = Some((mac.clone(), Instant::now()));
         let already_connected = dev.get_property::<bool>("Connected").await.unwrap_or(false);
         if !already_connected {
             let _ = dev.call::<_, _, ()>("Connect", &()).await;
         }
+        let alias = dev
+            .get_property::<String>("Alias")
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| mac.clone());
+        self.shared.known_phones.upsert(&mac, &alias, true);
+        self.notify_waiters();
         Ok(())
     }
 }
@@ -1955,7 +3609,7 @@ impl Bluetooth for TeslaBluezBluetooth {
                 None
             };
             let manual_target = {
-                let mut g = self.manual_connect_target.lock();
+                let mut g = self.shared.manual_connect_target.lock();
                 if let Some((ref mac, at)) = *g {
                     if at.elapsed() <= Duration::from_secs(30) {
                         Some(mac.clone())
@@ -1984,6 +3638,11 @@ impl Bluetooth for TeslaBluezBluetooth {
                     let name = prop_str(props, "Alias")
                         .or_else(|| prop_str(props, "Name"))
                         .unwrap_or_else(|| address.clone());
+                    let iap2 = has_iap2_uuid(props) || is_apple_modalias(props);
+                    self.shared.known_phones.upsert(&address, &name, iap2);
+                    if self.is_disconnect_held(&address) {
+                        continue;
+                    }
                     let connected = prop_bool(props, "Connected").unwrap_or(false);
                     let is_manual = manual_target
                         .as_deref()
@@ -1995,7 +3654,7 @@ impl Bluetooth for TeslaBluezBluetooth {
                         continue;
                     }
                     let mut class_of_device = prop_u32(props, "Class").unwrap_or(0);
-                    if class_of_device == 0 && (has_iap2_uuid(props) || is_apple_modalias(props)) {
+                    if class_of_device == 0 && iap2 {
                         class_of_device = 0x5a020c; // MAJOR_CLASS_PHONE
                     }
                     devices.push(PairedDevice {
@@ -2014,9 +3673,8 @@ impl Bluetooth for TeslaBluezBluetooth {
         &self,
         address: &str,
         service: Uuid,
-        on_pairing: PairingObserver,
+        _on_pairing: PairingObserver,
     ) -> io::Result<Box<dyn RfcommLink>> {
-        on_pairing(PairingPrompt::Unlock);
         let bdaddr = parse_bdaddr(address)?;
         let channel = sdp_lookup_rfcomm_channel(bdaddr, service).unwrap_or(1);
         let fd = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, BTPROTO_RFCOMM) };
@@ -2041,14 +3699,19 @@ impl Bluetooth for TeslaBluezBluetooth {
             return Err(err);
         }
         Ok(Box::new(FdRfcommLink {
-            fd: Mutex::new(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
+            fd: Mutex::new(Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))),
             closed: AtomicBool::new(false),
         }))
     }
 }
 
+enum EitherRegistrar {
+    UpdateAgent(bool),
+    NewHandle(BluezRegistrarHandle),
+}
+
 struct FdRfcommLink {
-    fd: Mutex<Option<OwnedFd>>,
+    fd: Mutex<Option<Arc<OwnedFd>>>,
     closed: AtomicBool,
 }
 
@@ -2057,14 +3720,14 @@ impl RfcommLink for FdRfcommLink {
         if self.closed.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let raw = {
+        let fd_arc = {
             let g = self.fd.lock();
             match g.as_ref() {
-                Some(f) => f.as_raw_fd(),
+                Some(f) => f.clone(),
                 None => return Ok(0),
             }
         };
-        let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
+        let n = unsafe { libc::read(fd_arc.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -2076,15 +3739,15 @@ impl RfcommLink for FdRfcommLink {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "rfcomm closed"));
         }
-        let raw = {
+        let fd_arc = {
             let g = self.fd.lock();
             match g.as_ref() {
-                Some(f) => f.as_raw_fd(),
+                Some(f) => f.clone(),
                 None => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "rfcomm closed")),
             }
         };
         while !data.is_empty() {
-            let n = unsafe { libc::write(raw, data.as_ptr().cast(), data.len()) };
+            let n = unsafe { libc::write(fd_arc.as_raw_fd(), data.as_ptr().cast(), data.len()) };
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -2095,9 +3758,9 @@ impl RfcommLink for FdRfcommLink {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Some(fd) = self.fd.lock().take() {
-            unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
-            drop(fd);
+        if let Some(fd_arc) = self.fd.lock().take() {
+            unsafe { libc::shutdown(fd_arc.as_raw_fd(), libc::SHUT_RDWR) };
+            drop(fd_arc);
         }
     }
 }
