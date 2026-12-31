@@ -1915,11 +1915,18 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
                 0xff => {
                     if pkt.len() >= 4 {
                         let idx = u16::from_le_bytes([pkt[2], pkt[3]]) as libc::c_ulong;
-                        let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
-                        if hs >= 0 {
-                            let _ = unsafe { libc::ioctl(hs, HCIDEVUP, idx) };
-                            unsafe { libc::close(hs) };
-                        }
+                        // Run HCIDEVUP on a separate thread so vhci-tx can immediately keep
+                        // polling /dev/vhci and forward HCI init commands (avoids self-deadlock).
+                        let _ = std::thread::Builder::new()
+                            .name(format!("vhci-up-{idx}"))
+                            .spawn(move || {
+                                std::thread::sleep(Duration::from_millis(50));
+                                let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
+                                if hs >= 0 {
+                                    let _ = unsafe { libc::ioctl(hs, HCIDEVUP, idx) };
+                                    unsafe { libc::close(hs) };
+                                }
+                            });
                     }
                 }
                 0x01 if pkt.len() > 1 => {
@@ -1988,7 +1995,12 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
         stop_acl.store(true, Ordering::Release);
     });
 
-    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..15 {
+        if is_hci_dev_up(0) == Some(true) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     Ok(format!(
         "已通过 /dev/vhci 挂载 USB 蓝牙 {:04x}:{:04x}",
         dinfo.vendor_id, dinfo.product_id
@@ -2222,8 +2234,22 @@ pub fn ensure_isolated_bluez(uart_tty: Option<&str>) -> Result<String, String> {
         }
         let _ = fs::create_dir_all("/var/run/bluetoothd");
         let _ = fs::create_dir_all("/var/lib/bluetooth");
-        if Path::new("/usr/bin/chpst").exists() {
-            let _ = Command::new("/usr/bin/chpst")
+        if Path::new("/bin/minijail0").exists() {
+            // Match Tesla's sandbox privilege/capability set so bsa can own org.bluez
+            // AND bind L2CAP/HCI sockets (CAP_NET_BIND_SERVICE|NET_ADMIN|NET_RAW = 0x3400).
+            Command::new("/bin/minijail0")
+                .args([
+                    "-T", "static", "-n", "--ambient", "-c", "0x3400",
+                    "-u", "bsa", "-g", "bsa", "-G", "--",
+                    bt_bin, "-n", "-E",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动隔离 BlueZ (minijail0) 失败: {e}"))?;
+        } else if let Some(chpst) = ["/sbin/chpst", "/usr/bin/chpst"].into_iter().find(|p| Path::new(p).exists()) {
+            let _ = Command::new(chpst)
                 .args(["-u", "bsa:bsa", bt_bin, "-n", "-E"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
