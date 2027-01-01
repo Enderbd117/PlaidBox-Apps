@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#181b21">
+<title>Moonlight</title>
+<link rel="icon" href="./logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./app.css">
+<script defer src="./i18n.js"></script>
+<script defer src="./model.js"></script>
+<script defer src="./ui.js"></script>
+<script defer src="./controls.js"></script>
+<script defer src="./stream.js"></script>
+<script defer src="./app.js"></script>
+</head>
+<body>
+<div id="shell">
+ <header id="toolbar">
+  <div id="windowSide">
+   <button type="button" id="windowToggle" class="tool" aria-label="缩小窗口" disabled><span id="windowGlyph" aria-hidden="true"></span></button>
+   <div id="left"><button id="home" class="flat" data-action="home" data-l10n-aria-label="返回电脑列表" aria-label="返回电脑列表"><img src="./logo.svg" alt=""><strong>Moonlight</strong></button></div>
+  </div>
+  <h1 id="title" data-l10n="电脑">电脑</h1>
+  <nav id="tools" data-l10n-aria-label="导航" aria-label="导航"></nav>
+ </header>
+ <main id="main" tabindex="-1">
+  <div class="empty"><i class="spinner"></i><h2 data-l10n="正在连接本机服务">正在连接本机服务</h2><p data-l10n="等待 Moonlight 伴生服务就绪">等待 Moonlight 伴生服务就绪</p></div>
+ </main>
+ <footer>
+  <button class="flat" id="summary" data-action="settings" data-l10n-aria-label="串流设置" aria-label="串流设置"></button>
+  <button class="flat" data-action="about" id="version">Moonlight 2.5.1</button>
+ </footer>
+</div>
+<dialog id="sheet" aria-labelledby="heading"><div id="content"></div></dialog>
+<output id="notice" role="status" hidden></output>
+<section id="player" hidden>
+ <video id="videoSurface" hidden muted playsinline disablepictureinpicture disableremoteplayback aria-hidden="true"></video>
+ <canvas id="screen" tabindex="-1" width="1280" height="720" data-l10n-aria-label="串流画面" aria-label="串流画面"></canvas>
+ <div class="waiting" id="waiting">
+  <div class="connect-orbit"><img src="./logo.svg" alt=""></div>
+  <h2 id="stage" data-l10n="正在启动串流">正在启动串流</h2><p id="nowPlaying"></p>
+  <button id="cancelStream" data-l10n="取消">取消</button>
+ </div>
+ <div id="drop" hidden>
+  <nav id="ribbon" data-l10n-aria-label="串流工具" aria-label="串流工具">
+   <button id="toolTouch" data-icon="touch" data-l10n="鼠标">鼠标</button>
+   <button id="toolKeys" data-icon="keyboard" data-l10n="键盘">键盘</button>
+   <button id="toolPad" data-icon="pad" data-l10n="手柄">手柄</button>
+   <button id="toolAudio" data-icon="volume" data-l10n="声音">声音</button>
+   <button id="toolFit" data-icon="fit" data-l10n="适配">适配</button>
+   <button id="toolStats" data-icon="chart" data-l10n="统计">统计</button>
+   <button id="toolExit" data-icon="stop" class="leave" data-l10n="断开">断开</button>
+  </nav>
+  <button id="handle" data-l10n-aria-label="显示或隐藏串流工具" aria-label="显示或隐藏串流工具" aria-expanded="false" data-icon="down"></button>
+ </div>
+ <output id="stats" hidden></output>
+ <div id="quickKeys" hidden>
+  <div id="keyRow"></div>
+  <form id="textForm"><input id="textInput" data-l10n-aria-label="输入文字" aria-label="输入文字" data-l10n-placeholder="发送文字到电脑" placeholder="发送文字到电脑" maxlength="120" spellcheck="false" autocomplete="off"><button class="primary" data-l10n="发送">发送</button><button type="button" id="hideKeys" class="square" data-l10n-aria-label="关闭键盘" aria-label="关闭键盘" data-icon="close"></button></form>
+ </div>
+ <div id="gameControls" hidden>
+  <div id="axis" class="stick"><div></div></div>
+  <div id="axis2" class="stick"><div></div></div>
+  <div class="shoulders">
+   <div><button data-trigger="0">LT</button><button data-bit="256">LB</button></div>
+   <div><button data-bit="512">RB</button><button data-trigger="1">RT</button></div>
+  </div>
+  <div class="dpad">
+   <button data-bit="1" data-l10n-aria-label="上" aria-label="上" data-icon="up"></button>
+   <button data-bit="4" data-l10n-aria-label="左" aria-label="左" data-icon="left"></button>
+   <button data-bit="8" data-l10n-aria-label="右" aria-label="右" data-icon="right"></button>
+   <button data-bit="2" data-l10n-aria-label="下" aria-label="下" data-icon="down"></button>
+  </div>
+  <div class="mid"><button data-bit="64">L3</button><button data-bit="32" data-l10n="选择">选择</button><button data-bit="16" data-l10n="开始">开始</button><button data-bit="128">R3</button></div>
+  <div class="face"><button data-bit="32768">Y</button><button data-bit="16384">X</button><button data-bit="8192">B</button><button data-bit="4096">A</button></div>
+ </div>
+ <div id="mouseKeys" hidden><button data-mouse="1" data-l10n="左键">左键</button><button data-mouse="2" data-l10n="中键">中键</button><button data-mouse="3" data-l10n="右键">右键</button></div>
+ <div id="toast" role="status" hidden></div>
+</section>
+<noscript>请使用支持 JavaScript 的车机 Chromium。 Enable JavaScript in the vehicle browser.</noscript>
+</body>
+</html>

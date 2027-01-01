@@ -1,0 +1,35 @@
+Moonlight MCU 2.5.1 is an independent client for authorized PlaidBox installations.
+It is not affiliated with Tesla, Moonlight, Sunshine or PlaidBox.
+Source for this build is supplied alongside the package in Moonlight-2.5.1-source.zip.
+
+Moonlight Common C, GPL-3.0
+https://github.com/moonlight-stream/moonlight-common-c/tree/b9260364ceec3cdf41cd617aab11a7a0bdbdbc6c
+ENet fork, MIT. Bundled with the core.
+nanors, MIT. Bundled with the core.
+Gorilla WebSocket v1.5.3, BSD-2-Clause
+https://github.com/gorilla/websocket/tree/v1.5.3
+D-Bus for Go v5.2.4, BSD-2-Clause
+https://github.com/godbus/dbus/tree/v5.2.4
+Go x/sys v0.51.0 (source dependency), BSD-3-Clause, same license as Go x/net
+https://pkg.go.dev/golang.org/x/sys@v0.51.0
+Go x/net/dns/dnsmessage v0.65.0, BSD-3-Clause
+https://pkg.go.dev/golang.org/x/net@v0.65.0/dns/dnsmessage
+The user interface is an independent implementation for PlaidBox,
+informed by Moonlight Qt (https://github.com/moonlight-stream/moonlight-qt).
+This product uses the system's OpenSSL, Expat, and Opus shared libraries.
+Native and compatibility paths optionally use the system FFmpeg 6
+libavcodec, libavutil and libswscale, VA-API through FFmpeg, liblz4,
+libjpeg-turbo, Xlib, Xext, Xrender, EGL, GLESv2 and PipeWire 0.3.
+These shared libraries and hardware drivers are not redistributed.
+Gamepads use the standard Linux input event interface.
+https://www.x.org/
+https://www.khronos.org/egl/
+https://www.khronos.org/opengles/
+https://pipewire.org/
+https://github.com/intel/libva
+https://github.com/lz4/lz4
+https://ffmpeg.org/
+https://libjpeg-turbo.org/
+PlaidBox SDK and reference packaging
+https://github.com/jiahao2333/PlaidBox-Apps
+The simulator-only test fixture and its test keys are not part of this application.

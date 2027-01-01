@@ -1,0 +1,100 @@
+#!/bin/bash
+# Only the controller's standard error is kept, never its lock descriptors.
+exec 3>&2
+exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
+exec </dev/null 2>&3 3>&-
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+APP=/opt/games/usr/appstore/webapps/moonlight.stream
+RUN=/run/appstore/services/moonlight.stream
+DATA=/opt/games/var/Plugin.moonlight.stream
+test "$(id -u)" = 0
+test ! -L "$DATA" && test ! -L "$RUN" || exit 1
+test -f "$APP/http/index.html"
+id tesla >/dev/null
+install -d -m 755 -o root -g root "$RUN"
+install -d -m 700 -o tesla -g tesla "$DATA"
+if ! chpst -u tesla:tesla test -x "$RUN"; then
+    echo "Moonlight cannot enter its runtime directory as tesla. Check the PlaidBox launch context." >&2
+    exit 1
+fi
+for name in moonlight-core moonlightd; do
+    test -f "$APP/bin/$name" && test ! -L "$APP/bin/$name" || exit 1
+    if ! cmp -s "$APP/bin/$name" "$RUN/$name"; then
+        tmp=$(mktemp "$RUN/.install.XXXXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        install -o root -g root -m 755 "$APP/bin/$name" "$tmp"
+        mv -f -- "$tmp" "$RUN/$name"
+        trap - EXIT
+    fi
+    chpst -u tesla:tesla "$RUN/$name" --version >/dev/null
+done
+install -d -m 755 -o root -g root "$RUN/http"
+for name in index.html app.css app.js i18n.js model.js ui.js link.js audio.js controls.js stream.js logo.svg moon.svg; do
+    test -f "$APP/http/$name" && test ! -L "$APP/http/$name" || exit 1
+    install -o root -g root -m 644 "$APP/http/$name" "$RUN/http/$name"
+done
+umask 077
+ulimit -c 0
+test ! -L "$RUN/ipc" || exit 1
+install -d -m 700 -o tesla -g tesla "$RUN/ipc"
+# Both roles run as the assigned user. This supervisor only manages its
+# own children. It never processes user input or changes network policy.
+# Preserve the firmware's existing media group memberships only for the
+# engine, never the HTTP process. Never grant a group the user lacks.
+groups=tesla:tesla
+available=" $(id -Gn tesla) "
+for group in video render pipewire audio input; do
+    if [[ "$available" == *" $group "* ]]; then groups+=":$group"; fi
+done
+args=("$RUN/moonlightd" --web "$RUN/http" --core "$RUN/moonlight-core" --data "$DATA")
+ns=/var/run/netns/chromium
+engine=
+ui=
+timer=
+stop_child() {
+    if [ -n "$1" ]; then
+        kill -TERM "$1" 2>/dev/null || true
+        wait "$1" 2>/dev/null || true
+    fi
+}
+finish() {
+    trap - EXIT HUP INT TERM
+    stop_child "$timer"
+    stop_child "$ui"
+    stop_child "$engine"
+}
+trap finish EXIT
+trap 'exit 0' HUP INT TERM
+net_id() {
+    if [ -e "$ns" ]; then stat -Lc '%d:%i' "$ns"; else printf 'default'; fi
+}
+start_ui() {
+    current=$(net_id)
+    if [ "$current" = default ]; then
+        chpst -u tesla:tesla "${args[@]}" --role ui &
+    else
+        /usr/bin/nsenter --net="$ns" chpst -u tesla:tesla "${args[@]}" --role ui &
+    fi
+    ui=$!
+}
+# Sunshine and the streaming worker use the L4 service's normal host network.
+chpst -u "$groups" "${args[@]}" --role engine &
+engine=$!
+start_ui
+while :; do
+    # Stay responsive to the controller's TERM while the timer is running.
+    sleep 3 &
+    timer=$!
+    wait "$timer" || true
+    timer=
+    kill -0 "$engine" 2>/dev/null || exit 1
+    if [ "$(net_id)" != "$current" ]; then
+        stop_child "$ui"
+        ui=
+        start_ui
+    else
+        kill -0 "$ui" 2>/dev/null || exit 1
+    fi
+done

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pack all 6 PlaidBox first-party & geek community apps into signed .tpkg.tar.gz bundles
+# Pack the six default applications and any explicitly requested additions.
 # Usage:
 #   SIGN_KEY=~/plaidbox-keys/myrepo.key bash scripts/pack_all.sh [out_dir]
 #   REPO_BASE_URL=https://repo.example.com/apps SIGN_KEY=... bash scripts/pack_all.sh dist
@@ -16,7 +16,18 @@ if [ -n "${SIGN_KEY:-}" ]; then
     SIGN_ARGS=(--sign-key "$SIGN_KEY")
 fi
 
-for app in tesla.toolbox sys.hud root.cockpit zerotier.one tailscale.vpn carplay.native; do
+apps=(tesla.toolbox sys.hud root.cockpit zerotier.one tailscale.vpn carplay.native)
+if [[ "${INCLUDE_MOONLIGHT:-0}" == 1 ]]; then
+    for name in moonlightd moonlight-core; do
+        if [[ ! -s "$REPO_ROOT/apps/moonlight.stream/bin/$name" ]]; then
+            echo "Missing $name. Run scripts/build_moonlight_bin.sh --fetch first." >&2
+            exit 1
+        fi
+    done
+    apps+=(moonlight.stream)
+fi
+
+for app in "${apps[@]}"; do
     echo "==> Packing $app..."
     python3 "$REPO_ROOT/sdk/tesla_app_sdk.py" pack "$REPO_ROOT/apps/$app" -o "$PKGS_DIR" "${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}"
 done

@@ -1,0 +1,44 @@
+{
+  "schema": "tesla-tpkg/v2",
+  "app_id": "moonlight.stream",
+  "name": "Moonlight 游戏串流",
+  "launcher_title_ascii": "Moonlight",
+  "summary": "驻车时通过局域网或已有的 Tailscale 网络串流自己的 Sunshine 电脑。支持配对、触控、键盘和手柄。",
+  "category": "games",
+  "type": "webapp",
+  "surfaces": [
+    "dock"
+  ],
+  "version": "2.5.1",
+  "glyph": "ML",
+  "color": "linear-gradient(135deg,#284dba,#102158)",
+  "permission_level": "L4",
+  "permissions": [
+    "net.internet",
+    "fs.persistent_rw",
+    "vehicle.dv_read",
+    "host.companion_service"
+  ],
+  "runtime": {
+    "allow_in_drive": false,
+    "network_mode": "internet",
+    "allowed_domains": [],
+    "cgroup_memory_mb": 512
+  },
+  "changelog": "左上角新增放大和缩小按钮。沿用原有顶栏，串流时按钮悬浮在画面上，不占用额外高度。",
+  "compatibility": {
+    "platforms": [
+      "infoz"
+    ],
+    "cpuid_dispatched_elf": false,
+    "fw_min": "2026.26",
+    "fw_max": "",
+    "min_chromium": 115,
+    "vehicles": [
+      "y"
+    ],
+    "orientations": [
+      "landscape"
+    ]
+  }
+}

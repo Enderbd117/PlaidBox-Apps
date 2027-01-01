@@ -43,20 +43,28 @@
 
 ---
 
+### 可选社区应用
+
+[Moonlight 2.5.1](src/moonlight/README.md)（`moonlight.stream`，L4，Dock）可在驻车时串流自己的 Sunshine 主机。面向 INFOZ 横屏，支持中英文、原生视频显示以及浏览器解码。默认打包列表保持不变。
+
+---
+
 ## 🗂️ 目录结构
 
 ```text
 PlaidBox-Apps/
-├── apps/                        # 6 款应用的完整 tpkg 源码目录
+├── apps/                        # 默认应用与可选社区应用的 tpkg 源码
 │   ├── tesla.toolbox/           #   特斯拉工程工具箱 (L4)
 │   ├── carplay.native/          #   纯软件原生 CarPlay (L4)
 │   ├── zerotier.one/            #   ZeroTier 车载异地组网 (L4)
 │   ├── tailscale.vpn/           #   Tailscale / Headscale 异地组网 (L4)
+│   ├── moonlight.stream/        #   驻车游戏串流（L4，可选）
 │   ├── root.cockpit/            #   Root Cockpit 文件管理器与真终端 (L4)
 │   └── sys.hud/                 #   顶栏算力与网速微胶囊 (L4 无头插件)
 ├── docs/
 │   └── TOOLBOX_CUSTOM_STUDIO_GUIDE_CN.md  # 工具箱「自定义工坊」与 .tbpack.json 功能包完全指南
 ├── src/
+│   ├── moonlight/               # Moonlight 原生核心、伴生服务和测试
 │   ├── cockpit_daemon.c         # root.cockpit 纯 C11 伴生守护源码
 │   ├── toolbox_paird.c          # tesla.toolbox 手机扫码工作台纯 C11 临时配对守护源码
 │   └── carplay-d/               # carplay.native 纯 Rust 静态 musl 引擎源码
@@ -64,6 +72,7 @@ PlaidBox-Apps/
 │   ├── build_cockpit_bin.sh     # 编译并审计 cockpit-d (GLIBC<=2.34, Zero-AVX2)
 │   ├── build_toolbox_bin.sh     # 编译并审计 toolbox-paird (GLIBC<=2.34, Zero-AVX2)
 │   ├── build_tailscale_bin.sh   # 交叉编译静态 Go multicall tailscaled (GOAMD64=v1)
+│   ├── build_moonlight_bin.sh   # 构建可选的 moonlight-core 与 moonlightd
 │   ├── build_carplay_bin.sh     # 编译静态 Rust musl carplay-d 并执行有线/无线回路自检
 │   └── pack_all.sh              # 一键签名打包全部 6 款应用并可选构建静态软件源
 ├── sdk/

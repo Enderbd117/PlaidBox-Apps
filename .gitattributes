@@ -1,0 +1,3 @@
+apps/moonlight.stream/** text=auto eol=lf
+apps/moonlight.stream/*.png binary
+scripts/build_moonlight_bin.sh text eol=lf

@@ -1,0 +1,37 @@
+{
+  "moonlight.stream": {
+    "title": "Moonlight",
+    "url": "http://127.0.0.1:49508/?v=2.5.1",
+    "platforms": [
+      "infoz"
+    ],
+    "useBrowserDeepLink": false,
+    "allowedUrls": [
+      "^http://127\\.0\\.0\\.1:49508/.*",
+      "^http://127\\.0\\.0\\.1:49542/.*",
+      "^http://127\\.0\\.0\\.1:29941/.*"
+    ],
+    "showLoading": false,
+    "iconImage": "./icon.png",
+    "buttonImage": "",
+    "showInLauncher": true,
+    "appIconIsVisibleExpression": "{true}",
+    "allowInDrive": false,
+    "mediaCardDisplayAppName": false,
+    "disableVideoBlocking": false,
+    "showVideoIsLimitedNotification": true,
+    "supportScrollWheelNavigation": false,
+    "allowBackgroundAudioWhenDismissed": false,
+    "canMaximizeAppWindow": true,
+    "showAppWindowTopBar": true,
+    "appWindowDefaultOpensToMaximized": true,
+    "appWindowDefaultOpensToWindowed": false,
+    "isBackgroundMainlyDark": true,
+    "appWindowBackgroundColorDefinition": "#15181e #15181e #15181e",
+    "verticalOffsetForTopAppWindowBar": 0,
+    "allowedWithBaseConnectivity": true,
+    "zoom": {
+      "default": 0
+    }
+  }
+}
