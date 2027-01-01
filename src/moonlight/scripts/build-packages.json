@@ -1,0 +1,155 @@
+{
+  "libssl-dev": {
+    "Package": "libssl-dev",
+    "Version": "3.0.20-1~deb12u2",
+    "Depends": "libssl3 (= 3.0.20-1~deb12u2)",
+    "Filename": "pool/main/o/openssl/libssl-dev_3.0.20-1~deb12u2_amd64.deb",
+    "Size": "2443308",
+    "SHA256": "43ef5c109056b1507a0972631ee8292e727029aeda1516b4672cb041730ae3af"
+  },
+  "libssl3": {
+    "Package": "libssl3",
+    "Version": "3.0.20-1~deb12u2",
+    "Depends": "libc6 (>= 2.34)",
+    "Filename": "pool/main/o/openssl/libssl3_3.0.20-1~deb12u2_amd64.deb",
+    "Size": "2036016",
+    "SHA256": "89be24b41bff568ee6e7caf5680a3d808e80315ed92e407056ce0fa7a5bda025"
+  },
+  "libopus-dev": {
+    "Package": "libopus-dev",
+    "Version": "1.3.1-3",
+    "Depends": "libopus0 (= 1.3.1-3)",
+    "Filename": "pool/main/o/opus/libopus-dev_1.3.1-3_amd64.deb",
+    "Size": "245572",
+    "SHA256": "4a9363b819862147bfb465ea5008968eda535605daff901a31d14da1d2c96fa0"
+  },
+  "libopus0": {
+    "Package": "libopus0",
+    "Version": "1.3.1-3",
+    "Depends": "libc6 (>= 2.29)",
+    "Filename": "pool/main/o/opus/libopus0_1.3.1-3_amd64.deb",
+    "Size": "195192",
+    "SHA256": "c172e212f9039e741916aa8e12f3670d1e049dc0c16685325641288c2d83faa7"
+  },
+  "libexpat1-dev": {
+    "Package": "libexpat1-dev",
+    "Version": "2.5.0-1+deb12u2",
+    "Depends": "libexpat1 (= 2.5.0-1+deb12u2), libc6-dev | libc-dev",
+    "Filename": "pool/main/e/expat/libexpat1-dev_2.5.0-1+deb12u2_amd64.deb",
+    "Size": "150980",
+    "SHA256": "757279c1ce56ca88ca519e4c01cffd94e8480ce936f53fe9b0d61dc1bab20394"
+  },
+  "libexpat1": {
+    "Package": "libexpat1",
+    "Version": "2.5.0-1+deb12u2",
+    "Depends": "libc6 (>= 2.36)",
+    "Filename": "pool/main/e/expat/libexpat1_2.5.0-1+deb12u2_amd64.deb",
+    "Size": "99888",
+    "SHA256": "2255e62fc22a86d2c544b8a3f516da9aee19383ad5742722ab4ce7f66a30dbc8"
+  },
+  "libturbojpeg0-dev": {
+    "Package": "libturbojpeg0-dev",
+    "Version": "1:2.1.5-2",
+    "Depends": "libturbojpeg0 (= 1:2.1.5-2)",
+    "Filename": "pool/main/libj/libjpeg-turbo/libturbojpeg0-dev_2.1.5-2_amd64.deb",
+    "Size": "235424",
+    "SHA256": "90a257e4a77dea3e1f99e589639f9c4838946c6d6af27908a6f7587ea3813b80"
+  },
+  "libavcodec-dev": {
+    "Package": "libavcodec-dev",
+    "Version": "7:6.1.1-3ubuntu5",
+    "Depends": "libavcodec60 (= 7:6.1.1-3ubuntu5), libavutil-dev (= 7:6.1.1-3ubuntu5), libswresample-dev (= 7:6.1.1-3ubuntu5)",
+    "Filename": "pool/universe/f/ffmpeg/libavcodec-dev_6.1.1-3ubuntu5_amd64.deb",
+    "Size": "6504074",
+    "SHA256": "4b54c484f58793f7b223763f764a01d558a3707d16ac6dd804c754f430eff369",
+    "Mirror": "https://archive.ubuntu.com/ubuntu/"
+  },
+  "libavutil-dev": {
+    "Package": "libavutil-dev",
+    "Version": "7:6.1.1-3ubuntu5",
+    "Depends": "libavutil58 (= 7:6.1.1-3ubuntu5)",
+    "Filename": "pool/universe/f/ffmpeg/libavutil-dev_6.1.1-3ubuntu5_amd64.deb",
+    "Size": "547468",
+    "SHA256": "3f43e8fd0353fda23ab1051ad2c99e137025f6b4bed9a4c0226139d5b6a871c8",
+    "Mirror": "https://archive.ubuntu.com/ubuntu/"
+  },
+  "libx11-dev": {
+    "Package": "libx11-dev",
+    "Version": "2:1.8.4-2+deb12u2",
+    "Filename": "pool/main/libx/libx11/libx11-dev_1.8.4-2+deb12u2_amd64.deb",
+    "Size": "836976",
+    "SHA256": "8493220d4309af1907a1f2f6eeb204c8103dafcc368394fbc4a0858c28612ff9"
+  },
+  "libxext-dev": {
+    "Package": "libxext-dev",
+    "Version": "2:1.3.4-1+b1",
+    "Filename": "pool/main/libx/libxext/libxext-dev_1.3.4-1+b1_amd64.deb",
+    "Size": "106884",
+    "SHA256": "591456aba90eeed7a1c1b044d469fd7704bf7d83af9dc574bbe2efc4a2fd1dba"
+  },
+  "x11proto-dev": {
+    "Package": "x11proto-dev",
+    "Version": "2022.1-1",
+    "Filename": "pool/main/x/xorgproto/x11proto-dev_2022.1-1_all.deb",
+    "Size": "598924",
+    "SHA256": "3cab66a6591774188a568f9b54c4e7956f18da76e0e0fc4a779db5f6bcc3f148"
+  },
+  "libgles-dev": {
+    "Package": "libgles-dev",
+    "Version": "1.6.0-1",
+    "Filename": "pool/main/libg/libglvnd/libgles-dev_1.6.0-1_amd64.deb",
+    "Size": "50372",
+    "SHA256": "901b06c4a5223560617e9362d26ab349f9d9dd3d79e7d87d6ce0b06a7c7128f4"
+  },
+  "libegl-dev": {
+    "Package": "libegl-dev",
+    "Version": "1.6.0-1",
+    "Filename": "pool/main/libg/libglvnd/libegl-dev_1.6.0-1_amd64.deb",
+    "Size": "19064",
+    "SHA256": "0ec9bffb024527dfb61eaeae44966e2b5b3114b3dc315b4117b0df95b1c96ef8"
+  },
+  "libgl-dev": {
+    "Package": "libgl-dev",
+    "Version": "1.6.0-1",
+    "Filename": "pool/main/libg/libglvnd/libgl-dev_1.6.0-1_amd64.deb",
+    "Size": "100164",
+    "SHA256": "ebc12df48ae53924e114d9358ef3da4306d7ef8f7179300af52f1faef8b5db3e"
+  },
+  "libdrm-dev": {
+    "Package": "libdrm-dev",
+    "Version": "2.4.114-1+b1",
+    "Filename": "pool/main/libd/libdrm/libdrm-dev_2.4.114-1+b1_amd64.deb",
+    "Size": "286852",
+    "SHA256": "073e7ac28672c7fb55141cf39ba1daa25667bd578c76dc43eb4f911b8d3a259a"
+  },
+  "libpipewire-0.3-dev": {
+    "Package": "libpipewire-0.3-dev",
+    "Version": "0.3.65-3+deb12u1",
+    "Filename": "pool/main/p/pipewire/libpipewire-0.3-dev_0.3.65-3+deb12u1_amd64.deb",
+    "Size": "62084",
+    "SHA256": "5dd9a75ea9d09791b38672b338a57a1b216727c94dcbb78b15a12ab411e99ff5"
+  },
+  "libspa-0.2-dev": {
+    "Package": "libspa-0.2-dev",
+    "Version": "0.3.65-3+deb12u1",
+    "Filename": "pool/main/p/pipewire/libspa-0.2-dev_0.3.65-3+deb12u1_amd64.deb",
+    "Size": "100164",
+    "SHA256": "22350821fe3abe1748240b5f45b5797cbcff6a6a9e4ff0dc4d3ac4d866c34894"
+  },
+  "libswscale-dev": {
+    "Package": "libswscale-dev",
+    "Version": "7:6.1.1-3ubuntu5",
+    "Depends": "libavutil-dev (= 7:6.1.1-3ubuntu5), libswscale7 (= 7:6.1.1-3ubuntu5)",
+    "Filename": "pool/universe/f/ffmpeg/libswscale-dev_6.1.1-3ubuntu5_amd64.deb",
+    "Size": "224022",
+    "SHA256": "34397042ccaf8ffcfd5ae09b66671dc74582d955b162783de5466a9deefc683b",
+    "Mirror": "https://archive.ubuntu.com/ubuntu/"
+  },
+  "libxrender-dev": {
+    "Package": "libxrender-dev",
+    "Version": "1:0.9.10-1.1",
+    "Filename": "pool/main/libx/libxrender/libxrender-dev_0.9.10-1.1_amd64.deb",
+    "Size": "41072",
+    "SHA256": "51be2e92b7bb9a81f8dbcad7a0086a58c779761c17f8aa13893b843bced0ae9b"
+  }
+}

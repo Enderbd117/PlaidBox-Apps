@@ -1,0 +1,4 @@
+/toolchain/
+/src/companion/vendor/
+/.venv/
+/dist/
