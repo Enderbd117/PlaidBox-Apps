@@ -1,8 +1,8 @@
 #!/bin/bash
-# Tailscale L4 Backend Helper v1.0.0
+# Tailscale L4 Backend Helper v1.0.2
 # 100% Pure Native Combined Multicall Engine (tailscaled + tailscale CLI, static Go ELF, ZERO server relay).
 # Supports car-screen QR login, AuthKey, Headscale (--login-server), Tailscale SSH, subnet routes & Top-Bar Capsule.
-# Bash 3.2.57 compatible, AppArmor usr.bin.jq pure-pipe clean, zero unguarded `[ ] &&`.
+# Bash 3.2.57 compatible, AppArmor usr.bin.jq pure-pipe clean, zero Oniguruma jq regex, zero unguarded `[ ] &&`.
 set -uo pipefail
 exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
@@ -295,7 +295,7 @@ publish_surfaces() {
         --arg ts "$(date -Iseconds)" \
         '{
             ok: true,
-            version: "1.0.1",
+            version: "1.0.2",
             enabled: $en,
             online: $onl,
             show_topbar: $stb,
@@ -325,6 +325,18 @@ publish_surfaces() {
     printf '%s\n' "$out_json"
 }
 
+extract_up_error_hint() {
+    if [ ! -s /var/log/appstore-ts-up.log ]; then
+        return 0
+    fi
+    grep -iE 'x509:|certificate|connection refused|no such host|i/o timeout|404|502|503|server gave HTTP response|tls:|failed|error' /var/log/appstore-ts-up.log 2>/dev/null \
+        | grep -viE 'To authenticate, visit:|timed out waiting|context deadline exceeded.*--timeout' \
+        | tail -n 1 \
+        | sed -E 's/tskey-[A-Za-z0-9_-]+/[REDACTED]/g; s/^[[:space:]]+//; s/[[:space:]]+$//' \
+        | tr '\r\n' '  ' \
+        | cut -c1-160 || true
+}
+
 run_tailscale_up_nonblock() {
     local auth_key="${1:-}"
     local hname lsrv esh ar ad
@@ -334,13 +346,34 @@ run_tailscale_up_nonblock() {
     ar="$(jq -r 'if .accept_routes == false then "false" else "true" end' "$CFG_FILE" 2>/dev/null || echo "true")"
     ad="$(jq -r 'if .accept_dns == true then "true" else "false" end' "$CFG_FILE" 2>/dev/null || echo "false")"
 
-    local up_args=(--socket="$TS_SOCK" up --reset --timeout=3s "--hostname=$hname" "--accept-dns=$ad" "--accept-routes=$ar")
+    local up_args=(--socket="$TS_SOCK" up --reset --timeout=12s "--hostname=$hname" "--accept-dns=$ad" "--accept-routes=$ar")
     if [ "$esh" = "true" ]; then up_args+=(--ssh); else up_args+=(--ssh=false); fi
     if [ -n "$lsrv" ]; then up_args+=("--login-server=$lsrv"); fi
     if [ -n "$auth_key" ]; then up_args+=("--auth-key=$auth_key"); fi
 
-    # Run tailscale up non-blocking so tailscaled immediately populates AuthURL or enters Running
-    timeout 4 "$RUN_TS_BIN" "${up_args[@]}" >/var/log/appstore-ts-up.log 2>&1 || true
+    # Clear stale up log and any lingering previous `tailscale up` attempt
+    pkill -f "tailscale.*--socket=$TS_SOCK up" 2>/dev/null || true
+    : > /var/log/appstore-ts-up.log 2>/dev/null || true
+
+    # Launch `tailscale up` asynchronously (12s handshake budget for 4G LTE / custom-port Headscale)
+    # and poll briefly (~2s) so the UI returns fast while catching quick AuthURL / Running / error transitions.
+    nohup timeout 15 "$RUN_TS_BIN" "${up_args[@]}" >/var/log/appstore-ts-up.log 2>&1 </dev/null &
+    local poll_i p_json p_bst p_url p_err
+    for poll_i in 1 2 3 4 5 6 7 8; do
+        sleep 0.25
+        p_json="$("$RUN_TS_BIN" --socket="$TS_SOCK" status --json 2>/dev/null || true)"
+        if [ -n "$p_json" ]; then
+            p_bst="$(printf '%s' "$p_json" | jq -r '.BackendState // ""' 2>/dev/null || true)"
+            p_url="$(printf '%s' "$p_json" | jq -r '.AuthURL // ""' 2>/dev/null || true)"
+            if [ "$p_bst" = "Running" ] || [ -n "$p_url" ]; then
+                break
+            fi
+        fi
+        p_err="$(extract_up_error_hint)"
+        if [ -n "$p_err" ]; then
+            break
+        fi
+    done
 }
 
 sync_runtime_and_topbar() {
@@ -402,6 +435,7 @@ sync_runtime_and_topbar() {
         fi
 
         if [ "$force_relogin" = "true" ]; then
+            : > /var/log/appstore-ts-up.log 2>/dev/null || true
             timeout 4 "$RUN_TS_BIN" --socket="$TS_SOCK" logout >/dev/null 2>&1 || true
             sleep 0.3
             trigger_up="true"
@@ -437,19 +471,30 @@ sync_runtime_and_topbar() {
             auth_url="$(grep -oE 'https?://[^[:space:]]+' /var/log/appstore-ts-up.log 2>/dev/null | tail -n1 || true)"
         fi
 
+        local up_err=""
+        if [ "$bst" != "Running" ] && [ -z "$auth_url" ]; then
+            up_err="$(extract_up_error_hint)"
+        fi
+
         if [ "$bst" = "Running" ] && [ -n "$vip" ]; then
             online="true"
             msg="原生 Tailscale ${ts_ver} 已组网在线 (${vip} · ${tun_mode}) · 可直接 ssh root@${vip} 连入车机"
         elif [ "$bst" = "NeedsLogin" ]; then
             if [ -n "$auth_url" ]; then
                 msg="请用手机扫描下方二维码完成 Tailscale / Headscale 授权登录"
+            elif [ -n "$up_err" ]; then
+                msg="连接控制端失败：${up_err}"
             else
                 msg="正在向控制服务器申请扫码授权链接..."
             fi
         elif [ "$bst" = "NeedsMachineAuth" ]; then
             msg="设备已登录，请在 Tailscale / Headscale 控制台批准该车辆上线"
         else
-            msg="正在连接 Tailscale 控制端 (${bst})..."
+            if [ -n "$up_err" ]; then
+                msg="连接控制端异常 (${bst})：${up_err}"
+            else
+                msg="正在连接 Tailscale 控制端 (${bst})..."
+            fi
         fi
     else
         if [ -S "$TS_SOCK" ]; then
@@ -515,19 +560,49 @@ case "$CMD" in
     up-b64)
         opts_json="$(printf '%s' "$ARG" | openssl base64 -d -A 2>/dev/null || true)"
         if [ -n "$opts_json" ] && printf '%s' "$opts_json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+            prev_lsrv="$(jq -r '.login_server // ""' "$CFG_FILE" 2>/dev/null || true)"
             akey="$(printf '%s' "$opts_json" | jq -r '.auth_key // ""' 2>/dev/null || true)"
-            clean_opts="$(printf '%s' "$opts_json" | jq 'del(.auth_key)')"
+            raw_hname="$(printf '%s' "$opts_json" | jq -r '.hostname // ""' 2>/dev/null || true)"
+            clean_hname="$(printf '%s' "$raw_hname" | tr -cd 'A-Za-z0-9-' | sed -E 's/^-+//; s/-+$//' | cut -c1-32)"
+            has_lsrv="$(printf '%s' "$opts_json" | jq -r 'if has("login_server") then "true" else "false" end' 2>/dev/null || echo "false")"
+            raw_lsrv="$(printf '%s' "$opts_json" | jq -r '.login_server // ""' 2>/dev/null || true)"
+            clean_lsrv="$(printf '%s' "$raw_lsrv" | tr -d ' \t\r\n')"
+            clean_lsrv="${clean_lsrv%/}"
+            if [ "$has_lsrv" = "true" ] && [ -n "$clean_lsrv" ]; then
+                lsrv_re='^https?://[][A-Za-z0-9.:-]+(/.*)?$'
+                if ! [[ "$clean_lsrv" =~ $lsrv_re ]]; then
+                    jq -n '{ok:false, message:"自定义控制端地址格式无效（示例：https://hs.example.com:8443）"}'
+                    exit 1
+                fi
+            fi
+            clean_opts="$(printf '%s' "$opts_json" | jq -c 'del(.auth_key)' 2>/dev/null || echo '{}')"
             tmp="${CFG_FILE}.tmp.$$"
-            jq --argjson p "$clean_opts" '
+            if jq \
+                --arg hname "$clean_hname" \
+                --arg lsrv "$clean_lsrv" \
+                --argjson has_lsrv "$has_lsrv" \
+                --argjson p "$clean_opts" '
                 .enabled = true
-                | .hostname = (if (($p.hostname // "") | length) > 0 then ($p.hostname | gsub("[^A-Za-z0-9-]"; "") | .[0:32]) else .hostname end)
-                | .login_server = (if ($p | has("login_server")) then ($p.login_server // "") else .login_server end)
+                | .hostname = (if ($hname | length) > 0 then $hname else .hostname end)
+                | .login_server = (if $has_lsrv then $lsrv else .login_server end)
                 | .enable_ssh = (if ($p | has("enable_ssh")) then ($p.enable_ssh == true) else .enable_ssh end)
                 | .accept_routes = (if ($p | has("accept_routes")) then ($p.accept_routes == true) else .accept_routes end)
                 | .accept_dns = (if ($p | has("accept_dns")) then ($p.accept_dns == true) else .accept_dns end)
-            ' "$CFG_FILE" > "$tmp" && mv -f "$tmp" "$CFG_FILE"
+            ' "$CFG_FILE" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+                mv -f "$tmp" "$CFG_FILE"
+            else
+                rm -f "$tmp"
+                jq -n '{ok:false, message:"保存 Tailscale 配置文件失败"}'
+                exit 1
+            fi
+            new_lsrv="$prev_lsrv"
+            if [ "$has_lsrv" = "true" ]; then new_lsrv="$clean_lsrv"; fi
+            force_relogin="false"
+            if [ "$new_lsrv" != "$prev_lsrv" ]; then
+                force_relogin="true"
+            fi
             signal_service_wake
-            sync_runtime_and_topbar "true" "$akey" "false"
+            sync_runtime_and_topbar "true" "$akey" "$force_relogin"
         else
             jq -n '{ok:false, message:"无效 Tailscale 配置参数"}'
             exit 1
@@ -550,7 +625,13 @@ case "$CMD" in
         patch_json="$(printf '%s' "$ARG" | openssl base64 -d -A 2>/dev/null || true)"
         if [ -n "$patch_json" ] && printf '%s' "$patch_json" | jq -e 'type == "object"' >/dev/null 2>&1; then
             tmp="${CFG_FILE}.tmp.$$"
-            jq --argjson p "$patch_json" '.style = ((.style // {}) + $p)' "$CFG_FILE" > "$tmp" && mv -f "$tmp" "$CFG_FILE"
+            if jq --argjson p "$patch_json" '.style = ((.style // {}) + $p)' "$CFG_FILE" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+                mv -f "$tmp" "$CFG_FILE"
+            else
+                rm -f "$tmp"
+                jq -n '{ok:false, message:"保存顶栏样式配置失败"}'
+                exit 1
+            fi
             sync_runtime_and_topbar "false" "" "false"
         else
             jq -n '{ok:false, message:"无效样式参数"}'

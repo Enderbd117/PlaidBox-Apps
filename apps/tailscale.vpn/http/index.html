@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>Tailscale 异地组网 v1.0</title>
+<title>Tailscale 异地组网 v1.0.2</title>
 <script src="./appstore-bridge.js"></script>
 <script src="./qrcode.js"></script>
 <style>
@@ -95,7 +95,7 @@
 <body>
   <div class="head">
     <div>
-      <h1 style="margin:0;font-size:20px;">Tailscale 异地组网 <span class="mono" style="font-size:13px;color:var(--mut);">v1.0</span></h1>
+      <h1 style="margin:0;font-size:20px;">Tailscale 异地组网 <span class="mono" style="font-size:13px;color:var(--mut);">v1.0.2</span></h1>
       <div class="hint" id="engineDesc">正在检测内置纯静态 tailscaled 原生引擎...</div>
     </div>
     <span class="badge b-off" id="stBadge">读取中...</span>
@@ -147,7 +147,7 @@
     <div style="display:flex;flex-direction:column;gap:14px;">
       <div class="card">
         <h2>控制端与高级组网参数（支持自建 Headscale）</h2>
-        <div class="hint">控制服务器留空即连接官方 Tailscale；填写自建 Headscale URL（如 <span class="mono">https://hs.example.com</span>）即可直连私有控制端。</div>
+        <div class="hint">控制服务器留空即连接官方 Tailscale；填写自建 Headscale URL（支持非标端口，如 <span class="mono">https://hs.example.com:8443</span>）即可直连私有控制端。</div>
         <div class="opt-group">
           <div class="opt-lbl">车辆节点名称（--hostname）</div>
           <div class="row" style="margin-top:0;">
@@ -157,7 +157,7 @@
         <div class="opt-group">
           <div class="opt-lbl">自定义控制端 URL（--login-server，留空用官方）</div>
           <div class="row" style="margin-top:0;">
-            <input id="srvIn" class="mono" maxlength="160" placeholder="留空=官方 Tailscale / 填写 Headscale 地址" onfocus="editingCfg=true" oninput="editingCfg=true">
+            <input id="srvIn" class="mono" maxlength="160" placeholder="留空=官方 / 自建示例 https://hs.example.com:8443" onfocus="editingCfg=true" oninput="editingCfg=true">
           </div>
         </div>
         <div class="opt-group">
