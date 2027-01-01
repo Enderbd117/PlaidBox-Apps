@@ -1225,10 +1225,10 @@ fn selftest_known_phones_and_bt_guards() -> Result<(), String> {
 /// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`),
 /// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict, corrupt pairrecord
 /// self-heal, wired-priority phase arbitration, media sink reset, diag redaction,
-/// shared Wi-Fi prefs, S3 Bluetooth hooks, paired-phone guards, and `1.0.20` version invariants.
+/// shared Wi-Fi prefs, S3 Bluetooth hooks, paired-phone guards, and `1.0.21` version invariants.
 pub fn run_cli_selftest() -> Result<String, String> {
-    if VERSION != "1.0.20" {
-        return Err(format!("expected carplay-d VERSION 1.0.20, got {VERSION}"));
+    if VERSION != "1.0.21" {
+        return Err(format!("expected carplay-d VERSION 1.0.21, got {VERSION}"));
     }
     selftest_diag_redaction().map_err(|e| format!("diag redaction selftest failed: {e}"))?;
     selftest_pair_records().map_err(|e| format!("pairrecord selftest failed: {e}"))?;
@@ -1253,8 +1253,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_is_1_0_20() {
-        assert_eq!(VERSION, "1.0.20");
+    fn version_is_1_0_21() {
+        assert_eq!(VERSION, "1.0.21");
     }
 
     #[test]

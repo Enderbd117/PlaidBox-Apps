@@ -1872,12 +1872,14 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
 
     let shared_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
     let stop = Arc::new(AtomicBool::new(false));
+    let vhci_idx = Arc::new(std::sync::atomic::AtomicI32::new(-1));
     VHCI_RUNNING.store(true, Ordering::Release);
 
     let stop_tx = stop.clone();
     let fd_tx = shared_fd.clone();
     let dev_tx = dev.clone();
     let iface_tx = iface.clone();
+    let vhci_idx_tx = vhci_idx.clone();
     let _ = std::thread::Builder::new().name("vhci-tx".to_owned()).spawn(move || {
         let mut buf = [0u8; 2048];
         while !stop_tx.load(Ordering::Acquire) {
@@ -1914,7 +1916,9 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
             match pkt[0] {
                 0xff => {
                     if pkt.len() >= 4 {
-                        let idx = u16::from_le_bytes([pkt[2], pkt[3]]) as libc::c_ulong;
+                        let raw_idx = u16::from_le_bytes([pkt[2], pkt[3]]);
+                        vhci_idx_tx.store(i32::from(raw_idx), Ordering::Release);
+                        let idx = raw_idx as libc::c_ulong;
                         // Run HCIDEVUP on a separate thread so vhci-tx can immediately keep
                         // polling /dev/vhci and forward HCI init commands (avoids self-deadlock).
                         let _ = std::thread::Builder::new()
@@ -1996,7 +2000,8 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
     });
 
     for _ in 0..15 {
-        if is_hci_dev_up(0) == Some(true) {
+        let idx = vhci_idx.load(Ordering::Acquire);
+        if idx >= 0 && is_hci_dev_up(idx) == Some(true) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -2489,7 +2494,23 @@ impl BtSharedRuntime {
             .await
             .map_err(|_| zbus::fdo::Error::AccessDenied("cannot verify Bluetooth peer".to_owned()))?;
         let paired = dev.get_property::<bool>("Paired").await.unwrap_or(false);
-        let blocked = dev.get_property::<bool>("Blocked").await.unwrap_or(false);
+        let mut blocked = dev.get_property::<bool>("Blocked").await.unwrap_or(false);
+        if paired && blocked {
+            let recently_paired = mac_from_bluez_dev_path(device_path)
+                .and_then(|m| normalize_bt_mac(&m).ok())
+                .is_some_and(|norm| {
+                    self.fresh_paired_at
+                        .lock()
+                        .get(&norm)
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+                });
+            if recently_paired {
+                let _ = dev.set_property("Blocked", false).await;
+                let _ = dev.set_property("Trusted", true).await;
+                blocked = dev.get_property::<bool>("Blocked").await.unwrap_or(false);
+                tracing::info!("[bt_tesla] Self-healed freshly paired peer Blocked flag -> {blocked}");
+            }
+        }
         if !paired || blocked {
             tracing::warn!("[bt_tesla] Rejecting unpaired or blocked inbound RFCOMM peer");
             return Err(zbus::fdo::Error::AccessDenied(
@@ -2611,8 +2632,27 @@ impl BtSharedRuntime {
             self.known_phones.upsert(&norm, &name, false);
         }
         if let Ok(dev) = zbus::Proxy::new(conn, "org.bluez", device_path, "org.bluez.Device1").await {
+            let _ = dev.set_property("Blocked", false).await;
             let _ = dev.set_property("Trusted", true).await;
         }
+        let conn_delayed = conn.clone();
+        let dev_path_delayed = device_path.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            if let Ok(dev) = zbus::Proxy::new(
+                &conn_delayed,
+                "org.bluez",
+                dev_path_delayed.as_str(),
+                "org.bluez.Device1",
+            )
+            .await
+            {
+                if dev.get_property::<bool>("Blocked").await.unwrap_or(false) {
+                    let _ = dev.set_property("Blocked", false).await;
+                }
+                let _ = dev.set_property("Trusted", true).await;
+            }
+        });
         self.notify_waiters();
         Ok(())
     }
@@ -3406,6 +3446,7 @@ impl TeslaBluezBluetooth {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| mac.clone());
+        let _ = dev.set_property("Blocked", false).await;
         let _ = dev.set_property("Trusted", true).await;
         let connected = dev.get_property::<bool>("Connected").await.unwrap_or(false);
         if !connected {
@@ -3530,6 +3571,7 @@ impl TeslaBluezBluetooth {
         let dev = zbus::Proxy::new(&conn, "org.bluez", dev_path.as_str(), "org.bluez.Device1")
             .await
             .map_err(|e| format!("找不到设备 {mac}: {e}"))?;
+        let _ = dev.set_property("Blocked", false).await;
         let _ = dev.set_property("Trusted", true).await;
         let already_paired = dev.get_property::<bool>("Paired").await.unwrap_or(false);
         if !already_paired {
@@ -3538,6 +3580,8 @@ impl TeslaBluezBluetooth {
                 .await
                 .map_err(|e| format!("蓝牙配对失败: {e}"))?;
         }
+        let _ = dev.set_property("Blocked", false).await;
+        let _ = dev.set_property("Trusted", true).await;
         self.shared.manual_disconnect_hold.lock().remove(&mac);
         self.shared.last_dial_attempt.lock().remove(&mac);
         *self.shared.manual_connect_target.lock() = Some((mac.clone(), Instant::now()));

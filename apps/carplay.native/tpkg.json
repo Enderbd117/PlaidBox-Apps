@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.20",
+  "version": "1.0.21",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#3e6ae1,#1d4ed8)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.20 全面修复多车型无线/有线兼容性与驻车 CPU 占用：1）修复 2026.26.300.12 等固件无线网卡动态编号（如 phy95）被硬编码 phy0 拦住导致 5GHz 专网卡“正在准备”的问题，无内置射频车型（如 Model Y L）自动回退共享 Wi-Fi 并清晰提示；2）加固 iOS 26/27 有线 Lockdown Pair 握手（1400B 分片避开 USB 512B ZLP 边界、20s 密码确认窗口不提前断流、request_pair 后自动 StartSession/ValidatePair 核验与经典 Pair 回退）；3）优化无 iPhone 接入时的 USB 空载轮询，显著降低 Intel Atom 车机驻车 CPU 占用；4）优化 Intel 博通 (bcm) 蓝牙车型的有线/CSR8510 引导提示。",
+  "changelog": "v1.0.21 深度修复外接 USB 蓝牙与 2026.14 固件无线配对兼容性（感谢 @morningstar-ski 贡献 PR #13）：1）修复 /dev/vhci 桥接线程内同步触发 HCIDEVUP 导致的自锁死问题，并动态追踪内核分配的真实 hci 序号（兼容 hci1+）；2）在 2026.14 隔离模式下通过 minijail0 -c 0x3400 赋予独立 bluetoothd 必需的 CAP_NET_ADMIN / CAP_NET_RAW 能力；3）新增配对后自动解除 BlueZ Blocked 标志并置 Trusted=true 的自愈逻辑，避免首次无线配对被拦截。",
   "compatibility": {
     "platforms": [
       "infoz",

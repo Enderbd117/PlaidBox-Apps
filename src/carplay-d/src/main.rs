@@ -1,4 +1,4 @@
-//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.20)
+//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.21)
 //!
 //! Pure-Rust, zero-dongle, offline-MFi wired USB (`nusb` + `smoltcp` NCM) & wireless
 //! (`zbus` BlueZ + `wlan0` mDNS AirPlay + LAN upstream relay) CarPlay engine for Tesla INFOZ.

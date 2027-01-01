@@ -35,6 +35,7 @@
     "fw_max": "",
     "min_chromium": 115,
     "vehicles": [
+      "3",
       "y"
     ],
     "orientations": [
